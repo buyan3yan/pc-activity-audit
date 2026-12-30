@@ -2,7 +2,6 @@
 
 **简体中文** | [English](README.en.md)
 
-> **100% 纯本地运行 · 纯原生 Windows 桌面应用（PySide6） · 零监听端口与零遥测 · 非对称两级加密保险箱 · 7 天 / 20 GB 自动轮替 · GNU GPL v3.0 开源**
 
 **PC Activity Audit** 是一款面向个人 Windows 计算机的本地安全审计与防篡改自查工具。它采用「低优先级无窗口后台采集器（`PCActivityAuditCollector.exe`） + 纯原生桌面控制台（`PCActivityAudit.exe`）」双端架构，帮助设备所有者在离座、宿舍或共享桌面场景下，以极低资源开销透明掌握电脑是否被他人动过、何时被解锁、打开或复制了哪些文件以及接入了什么外设。
 
