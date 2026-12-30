@@ -58,6 +58,7 @@ CREATE TABLE IF NOT EXISTS events (
     detail TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_ev_day_ts ON events(day, ts);
+CREATE INDEX IF NOT EXISTS idx_ev_day_cat_ts ON events(day, category, ts DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_ev_ts ON events(ts);
 CREATE INDEX IF NOT EXISTS idx_ev_cat ON events(category, ts);
 
@@ -124,6 +125,34 @@ def _sanitize_camera_settings(parsed: Optional[Dict[str, Any]]) -> Dict[str, Any
     merged["lock_min_sec"] = max(0, min(3600, lm))
     for bkey in ("on_idle_resume", "on_unlock_wake", "on_usb", "on_pin_fuse"):
         merged[bkey] = bool(merged.get(bkey, True))
+    return merged
+
+
+def _sanitize_retention_settings(parsed: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    merged = dict(config.DEFAULT_RETENTION_SETTINGS)
+    if isinstance(parsed, dict):
+        for k in merged:
+            if k in parsed:
+                merged[k] = parsed[k]
+    try:
+        days = int(round(float(merged.get("retention_days", config.RETENTION_DAYS))))
+    except Exception:
+        days = int(config.RETENTION_DAYS)
+    merged["retention_days"] = max(1, min(365, days))
+    try:
+        max_gb = float(merged.get("max_total_gb", config.MAX_TOTAL_GB))
+    except Exception:
+        max_gb = float(config.MAX_TOTAL_GB)
+    max_gb = round(max(1.0, min(500.0, max_gb)), 1)
+    merged["max_total_gb"] = int(max_gb) if max_gb.is_integer() else max_gb
+    return merged
+
+
+def _sanitize_privacy_settings(parsed: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    merged = dict(config.DEFAULT_PRIVACY_SETTINGS)
+    if isinstance(parsed, dict) and "skip_private_browser" in parsed:
+        merged["skip_private_browser"] = bool(parsed["skip_private_browser"])
+    merged["skip_private_browser"] = bool(merged.get("skip_private_browser", True))
     return merged
 
 
@@ -276,6 +305,14 @@ class AuditDB:
             self._conn.commit()
             return int(cur.lastrowid)
 
+    def get_camera_photo_rel_path(self, photo_id: int) -> Optional[str]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT rel_path FROM camera_photos WHERE id = ?",
+                (photo_id,),
+            ).fetchone()
+            return str(row["rel_path"]) if row else None
+
     def delete_camera_photo(self, photo_id: int) -> Optional[str]:
         with self._lock:
             row = self._conn.execute(
@@ -288,6 +325,192 @@ class AuditDB:
             self._conn.execute("DELETE FROM camera_photos WHERE id = ?", (photo_id,))
             self._conn.commit()
             return rel
+
+    def delete_camera_photo_safe(self, photo_id: int, camera_dir: Optional[Path] = None) -> tuple[bool, str]:
+        """Verify encrypted file removal on disk BEFORE removing DB row (prevents R14 orphans)."""
+        cam_root = (Path(camera_dir) if camera_dir is not None else Path(config.CAMERA_DIR)).resolve()
+        rel = self.get_camera_photo_rel_path(photo_id)
+        if not rel:
+            return (False, "照片记录不存在")
+        target = (cam_root / rel).resolve()
+        try:
+            target.relative_to(cam_root)
+        except ValueError:
+            return (False, "文件路径越界，已拒绝删除")
+
+        if target.exists():
+            try:
+                target.unlink()
+            except OSError as exc:
+                return (False, f"磁盘文件删除失败（可能正被占用）：{exc}")
+            if target.exists():
+                return (False, "磁盘文件仍然存在，已保留记录供重试")
+
+        # File confirmed absent -> remove DB index and empty parent folder
+        self.delete_camera_photo(photo_id)
+        try:
+            if target.parent.is_dir() and target.parent != cam_root and not any(target.parent.iterdir()):
+                target.parent.rmdir()
+        except OSError:
+            pass
+        return (True, "ok")
+
+    def insert_events_and_set_meta(
+        self,
+        events_batch: List[tuple],
+        meta_key: str,
+        meta_value: str,
+    ) -> int:
+        """Atomically insert event rows and update a cursor meta key in one SQLite transaction (R05)."""
+        inserted = 0
+        mirror_items: List[tuple] = []
+        with self._lock:
+            for item in events_batch:
+                ts, day, category, event_type, summary, detail, severity = item
+                self._conn.execute(
+                    """
+                    INSERT INTO events (ts, day, category, event_type, severity, summary, detail)
+                    VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (ts, day, category, event_type, severity, summary, detail),
+                )
+                inserted += 1
+                if severity in ("warn", "alert"):
+                    mirror_items.append((ts, event_type, severity, summary, detail))
+            self._conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (meta_key, meta_value),
+            )
+            self._conn.commit()
+        if mirror_items:
+            ml = _get_mirror_log()
+            if ml is not None:
+                for ts, event_type, severity, summary, detail in mirror_items:
+                    ml.append(ts, event_type, severity, summary, detail)
+        return inserted
+
+    def get_retention_settings(self) -> Dict[str, Any]:
+        with self._lock:
+            raw = self.get_meta("retention_settings", "")
+        parsed = None
+        if raw:
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except Exception:
+                parsed = None
+        return _sanitize_retention_settings(parsed)
+
+    def has_custom_retention_settings(self) -> bool:
+        with self._lock:
+            return bool(self.get_meta("retention_settings", "").strip())
+
+    def set_retention_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                ("retention_settings",),
+            ).fetchone()
+            parsed: Dict[str, Any] = {}
+            if row and row["value"]:
+                try:
+                    obj = json.loads(row["value"])
+                    if isinstance(obj, dict):
+                        parsed = obj
+                except Exception:
+                    parsed = {}
+            cur = _sanitize_retention_settings(parsed)
+            if isinstance(updates, dict):
+                for k in cur:
+                    if k in updates:
+                        cur[k] = updates[k]
+            sanitized = _sanitize_retention_settings(cur)
+            self._conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("retention_settings", json.dumps(sanitized, ensure_ascii=False)),
+            )
+            self._conn.commit()
+            return sanitized
+
+    def get_privacy_settings(self) -> Dict[str, Any]:
+        with self._lock:
+            raw = self.get_meta("privacy_settings", "")
+        parsed = None
+        if raw:
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    parsed = obj
+            except Exception:
+                parsed = None
+        return _sanitize_privacy_settings(parsed)
+
+    def set_privacy_settings(self, updates: Dict[str, Any]) -> Dict[str, Any]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM meta WHERE key = ?",
+                ("privacy_settings",),
+            ).fetchone()
+            parsed: Dict[str, Any] = {}
+            if row and row["value"]:
+                try:
+                    obj = json.loads(row["value"])
+                    if isinstance(obj, dict):
+                        parsed = obj
+                except Exception:
+                    parsed = {}
+            cur = _sanitize_privacy_settings(parsed)
+            if isinstance(updates, dict):
+                for k in cur:
+                    if k in updates:
+                        cur[k] = updates[k]
+            sanitized = _sanitize_privacy_settings(cur)
+            self._conn.execute(
+                "INSERT INTO meta(key, value) VALUES (?, ?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                ("privacy_settings", json.dumps(sanitized, ensure_ascii=False)),
+            )
+            self._conn.commit()
+            return sanitized
+
+    def get_expired_media_rows(self, cutoff_ts: float) -> Dict[str, List[Dict[str, Any]]]:
+        with self._lock:
+            fr = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT id, rel_path FROM frames WHERE ts < ?",
+                    (cutoff_ts,),
+                ).fetchall()
+            ]
+            cm = [
+                dict(r)
+                for r in self._conn.execute(
+                    "SELECT id, rel_path FROM camera_photos WHERE ts < ?",
+                    (cutoff_ts,),
+                ).fetchall()
+            ]
+        return {"frames": fr, "camera_photos": cm}
+
+    def delete_frames_by_ids(self, ids: List[int]) -> int:
+        if not ids:
+            return 0
+        with self._lock:
+            placeholders = ",".join("?" for _ in ids)
+            c = self._conn.execute(f"DELETE FROM frames WHERE id IN ({placeholders})", tuple(ids)).rowcount
+            self._conn.commit()
+            return int(c)
+
+    def delete_camera_photos_by_ids(self, ids: List[int]) -> int:
+        if not ids:
+            return 0
+        with self._lock:
+            placeholders = ",".join("?" for _ in ids)
+            c = self._conn.execute(f"DELETE FROM camera_photos WHERE id IN ({placeholders})", tuple(ids)).rowcount
+            self._conn.commit()
+            return int(c)
 
     def get_camera_settings(self) -> Dict[str, Any]:
         with self._lock:
@@ -344,12 +567,33 @@ class AuditDB:
             row = self._conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
             return row["value"] if row else default
 
-    def prune_older_than(self, cutoff_ts: float) -> Dict[str, int]:
+    def prune_older_than(
+        self,
+        cutoff_ts: float,
+        skip_frame_ids: Optional[set[int]] = None,
+        skip_camera_ids: Optional[set[int]] = None,
+    ) -> Dict[str, int]:
+        skip_f = skip_frame_ids or set()
+        skip_c = skip_camera_ids or set()
         with self._lock:
-            c1 = self._conn.execute("DELETE FROM frames WHERE ts < ?", (cutoff_ts,)).rowcount
+            if skip_f:
+                ph = ",".join("?" for _ in skip_f)
+                c1 = self._conn.execute(
+                    f"DELETE FROM frames WHERE ts < ? AND id NOT IN ({ph})",
+                    (cutoff_ts, *skip_f),
+                ).rowcount
+            else:
+                c1 = self._conn.execute("DELETE FROM frames WHERE ts < ?", (cutoff_ts,)).rowcount
             c2 = self._conn.execute("DELETE FROM window_spans WHERE end_ts < ?", (cutoff_ts,)).rowcount
             c3 = self._conn.execute("DELETE FROM events WHERE ts < ?", (cutoff_ts,)).rowcount
-            c4 = self._conn.execute("DELETE FROM camera_photos WHERE ts < ?", (cutoff_ts,)).rowcount
+            if skip_c:
+                ph = ",".join("?" for _ in skip_c)
+                c4 = self._conn.execute(
+                    f"DELETE FROM camera_photos WHERE ts < ? AND id NOT IN ({ph})",
+                    (cutoff_ts, *skip_c),
+                ).rowcount
+            else:
+                c4 = self._conn.execute("DELETE FROM camera_photos WHERE ts < ?", (cutoff_ts,)).rowcount
             self._conn.commit()
             try:
                 av = int(self._conn.execute("PRAGMA auto_vacuum").fetchone()[0])
@@ -367,8 +611,9 @@ class AuditDB:
             ml.prune_older_than(cutoff_ts)
         return {"frames": c1, "window_spans": c2, "events": c3, "camera_photos": c4}
 
-    def purge_all_tables(self) -> Dict[str, int]:
-        """Permanently erase all frames, camera_photos, window_spans, events and physically VACUUM the database."""
+    def purge_all_tables(self) -> Dict[str, Any]:
+        """Erase all frames, camera_photos, window_spans, events, compact DB, and report honest receipts."""
+        vacuum_ok = False
         with self._lock:
             c1 = self._conn.execute("DELETE FROM frames").rowcount
             c2 = self._conn.execute("DELETE FROM window_spans").rowcount
@@ -379,12 +624,21 @@ class AuditDB:
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
                 self._conn.execute("VACUUM")
                 self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                vacuum_ok = True
             except Exception:
-                pass
+                vacuum_ok = False
+        mirror_cleared = True
         ml = _get_mirror_log()
         if ml is not None:
-            ml.clear()
-        return {"frames": c1, "window_spans": c2, "events": c3, "camera_photos": c4}
+            mirror_cleared = bool(ml.clear())
+        return {
+            "frames": c1,
+            "window_spans": c2,
+            "events": c3,
+            "camera_photos": c4,
+            "vacuum_ok": vacuum_ok,
+            "mirror_cleared": mirror_cleared,
+        }
 
     def delete_camera_photos_for_day(self, day: str) -> int:
         with self._lock:

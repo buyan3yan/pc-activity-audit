@@ -19,10 +19,8 @@ PRIVACY_SKIP_EXES = {
     "bitwarden.exe",
     "enpass.exe",
 }
-PRIVACY_SKIP_TITLE_KEYWORDS = [
-    "inprivate",
-    "无痕",
-    "incognito",
+# Always skipped across all visible screens (password managers & online banking)
+PRIVACY_ALWAYS_SKIP_TITLE_KEYWORDS = [
     "网上银行",
     "个人网银",
     "密码管理",
@@ -31,13 +29,32 @@ PRIVACY_SKIP_TITLE_KEYWORDS = [
     "1password",
     "keepass",
 ]
+# Optional private/incognito browser skip keywords (user-toggleable in Settings)
+PRIVACY_BROWSER_TITLE_KEYWORDS = [
+    "inprivate",
+    "无痕",
+    "incognito",
+]
+PRIVACY_SKIP_TITLE_KEYWORDS = PRIVACY_ALWAYS_SKIP_TITLE_KEYWORDS + PRIVACY_BROWSER_TITLE_KEYWORDS
 
-# Retention & storage hard limits
+DEFAULT_PRIVACY_SETTINGS: Dict[str, Any] = {
+    "skip_private_browser": True,
+}
+
+# Retention & storage hard limits (GiB = 1024^3 bytes; user-customizable via SQLite meta)
 RETENTION_DAYS = 7
 MAX_TOTAL_GB = 20.0
-PRUNE_TRIGGER_GB = 19.2   # Start pruning oldest hourly frame buckets once >= 19.2 GB
-PRUNE_TARGET_GB = 18.0    # Prune down to <= 18.0 GB so we always stay comfortably under 20 GB
+PRUNE_TRIGGER_GB = 19.2   # Default trigger threshold (~96% of 20 GiB)
+PRUNE_TARGET_GB = 18.0    # Default target threshold (~90% of 20 GiB)
 PRUNE_INTERVAL_SEC = 300  # Check disk budget every 5 minutes
+MIN_FREE_DISK_BYTES = 2 * (1024 ** 3)  # Pause new media writes if drive free space < 2 GiB
+
+DEFAULT_RETENTION_SETTINGS: Dict[str, Any] = {
+    "retention_days": 7,     # Allowed: 1..365 days
+    "max_total_gb": 20.0,    # Allowed: 1..500 GiB
+}
+
+VAULT_MARKER_FILENAME = ".pca_vault_marker"
 
 # Capture tuning (optimized for ultra-low CPU & crisp dual-monitor readability)
 WINDOW_POLL_SEC = 1.0       # Foreground window & lock/idle check interval
@@ -66,13 +83,33 @@ DEFAULT_CAMERA_SETTINGS: Dict[str, Any] = {
     "on_pin_fuse": True,        # Trigger when 5 wrong dashboard PINs trip the fuse
 }
 
+# Exact path-component & filename ignore rules (fixes double-backslash raw-string bug R12)
+IGNORE_DIR_NAMES = {
+    "pc_activity_audit",
+    ".git",
+    "__pycache__",
+    ".venv",
+    "venv",
+    "node_modules",
+    ".pytest_cache",
+}
+IGNORE_FILE_SUFFIXES = (
+    ".tmp",
+    ".crdownload",
+    ".part",
+    ".jenc",
+    ".db-wal",
+    ".db-shm",
+)
+IGNORE_FILE_PREFIXES = ("~$",)
+
 BASE_IGNORE_SUBSTRINGS = [
-    r"\pc_activity_audit",
-    r"\.git\\",
-    r"\__pycache__",
-    r"\.venv\\",
-    r"\node_modules\\",
-    r"\~$",
+    "\\pc_activity_audit\\",
+    "\\.git\\",
+    "\\__pycache__\\",
+    "\\.venv\\",
+    "\\node_modules\\",
+    "\\~$",
     ".tmp",
     ".crdownload",
     ".part",
@@ -80,6 +117,48 @@ BASE_IGNORE_SUBSTRINGS = [
     ".db-wal",
     ".db-shm",
 ]
+
+
+def is_path_ignored(path: str) -> bool:
+    """Case-insensitive exact path-component, prefix, suffix, and own-directory ignore check."""
+    if not path:
+        return True
+    try:
+        norm = os.path.normcase(os.path.normpath(path))
+    except Exception:
+        norm = path.replace("/", "\\").lower()
+
+    # 1. Own vault / app / mirror directories (exact directory prefix)
+    cfg = get_config()
+    for own_p in (cfg.data_dir, cfg.app_dir, cfg.mirror_log_path.parent):
+        try:
+            own_norm = os.path.normcase(os.path.normpath(str(own_p)))
+        except Exception:
+            continue
+        if norm == own_norm or norm.startswith(own_norm + os.sep):
+            return True
+
+    # 2. Exact directory component matching (does NOT falsely match .github or node_modules_backup)
+    parts = [p for p in norm.replace("/", "\\").split("\\") if p]
+    for comp in parts[:-1]:
+        if comp in IGNORE_DIR_NAMES:
+            return True
+    if parts and parts[-1] in IGNORE_DIR_NAMES:
+        return True
+    # Also ignore Windows user AppData\Local\Temp paths
+    for idx in range(len(parts) - 2):
+        if parts[idx] == "appdata" and parts[idx + 1] == "local" and parts[idx + 2] == "temp":
+            return True
+
+    # 3. Filename prefixes & suffixes
+    fname = parts[-1] if parts else ""
+    for pref in IGNORE_FILE_PREFIXES:
+        if fname.startswith(pref):
+            return True
+    for suf in IGNORE_FILE_SUFFIXES:
+        if fname.endswith(suf):
+            return True
+    return False
 
 DEFAULT_MUTEX_NAME = "Local\\PCActivityAuditDaemonMutex"
 DEFAULT_PIPE_NAME = r"\\.\pipe\PCActivityAuditControl"

@@ -410,6 +410,17 @@ class CameraAuditManager:
                 rem = int(min_gap - (now - self._last_capture_ts))
                 return False, f"处于抓拍冷却期（剩余 {rem} 秒）", None
 
+            # Pre-write quota & minimum free-disk protection (R04; manual tests still allowed if disk >= 512 MiB)
+            from retention import check_disk_free_bytes
+            free_bytes = check_disk_free_bytes(Path(config.DATA_DIR))
+            if not manual:
+                if self.db.get_meta("quota_paused", "0") == "1":
+                    return False, "存储空间已达上限，已暂停自动抓拍", None
+                if free_bytes < int(config.MIN_FREE_DISK_BYTES):
+                    return False, "磁盘剩余空间低于 2 GiB，已暂停自动抓拍", None
+            elif free_bytes < 512 * 1024 * 1024:
+                return False, "磁盘剩余空间不足 512 MiB，无法保存测试照片", None
+
             # Strict zero-plaintext policy for biometric camera photos
             if self._vault_pub is None:
                 self._vault_pub = load_public_key()

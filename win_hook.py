@@ -28,6 +28,11 @@ WINEVENT_OUTOFCONTEXT = 0x0000
 WINEVENT_SKIPOWNPROCESS = 0x0002
 OBJID_WINDOW = 0
 WM_QUIT = 0x0012
+WM_POWERBROADCAST = 0x0218
+PBT_APMSUSPEND = 0x0004
+PBT_APMRESUMESUSPEND = 0x0007
+PBT_APMRESUMEAUTOMATIC = 0x0012
+HWND_MESSAGE = -3
 
 WINEVENTPROC = ctypes.WINFUNCTYPE(
     None,
@@ -62,15 +67,20 @@ class WinEventTracker:
         self,
         on_folder_opened: Callable[[float, str, str], None],
         on_instant_window: Callable[[float, int, str], None],
+        on_power_resume: Optional[Callable[[float, str], None]] = None,
     ):
         self.on_folder_opened = on_folder_opened
         self.on_instant_window = on_instant_window
+        self.on_power_resume = on_power_resume
         self._queue: "queue.Queue[Optional[Tuple[float, int, int, str, str]]]" = queue.Queue(maxsize=2048)
         self._stop_event = threading.Event()
         self._hook_tid: Optional[int] = None
         self._hook_thread: Optional[threading.Thread] = None
         self._worker_thread: Optional[threading.Thread] = None
         self._callback_ref = None  # Keep ctypes callback alive!
+        self._pwr_hwnd: Optional[int] = None
+        self._last_suspend_ts: float = 0.0
+        self._last_resume_emit_ts: float = 0.0
 
         self._last_explorer_path_by_hwnd: Dict[int, str] = {}
         self._last_folder_logged: Tuple[str, float] = ("", 0.0)
@@ -147,6 +157,43 @@ class WinEventTracker:
         h2 = user32.SetWinEventHook(EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_NAMECHANGE, 0, self._callback_ref, 0, 0, flags)
         logger.info("WinEventHook installed (foreground=%s, namechange=%s)", bool(h1), bool(h2))
 
+        # Lightweight message-only window to catch WM_POWERBROADCAST (S0ix Modern Standby & S3 wake)
+        pwr_hwnd = None
+        wnd_cls_atom = None
+        if self.on_power_resume is not None:
+            try:
+                import win32api
+                import win32con
+
+                def _wnd_proc(hwnd, msg_id, wparam, lparam):
+                    if msg_id == WM_POWERBROADCAST:
+                        now = time.time()
+                        if wparam == PBT_APMSUSPEND:
+                            self._last_suspend_ts = now
+                        elif wparam in (PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC):
+                            if now - self._last_resume_emit_ts >= 5.0:
+                                self._last_resume_emit_ts = now
+                                slept = max(0, int(now - self._last_suspend_ts)) if self._last_suspend_ts > 0 else 0
+                                reason = "modern_or_sleep_resume" if wparam == PBT_APMRESUMESUSPEND else "auto_resume"
+                                try:
+                                    self.on_power_resume(now, f"{reason}:{slept}")
+                                except Exception:
+                                    pass
+                        return 1
+                    return win32gui.DefWindowProc(hwnd, msg_id, wparam, lparam)
+
+                wc = win32gui.WNDCLASS()
+                wc.lpfnWndProc = _wnd_proc
+                wc.lpszClassName = f"PCActivityAuditPwrWnd_{self._hook_tid}"
+                wc.hInstance = win32api.GetModuleHandle(None)
+                wnd_cls_atom = win32gui.RegisterClass(wc)
+                pwr_hwnd = win32gui.CreateWindow(
+                    wnd_cls_atom, "", 0, 0, 0, 0, 0, HWND_MESSAGE, 0, wc.hInstance, None
+                )
+                self._pwr_hwnd = pwr_hwnd
+            except Exception as exc:
+                logger.debug("Power broadcast window creation skipped: %s", exc)
+
         msg = wintypes.MSG()
         while not self._stop_event.is_set():
             ret = user32.GetMessageW(ctypes.byref(msg), 0, 0, 0)
@@ -155,6 +202,18 @@ class WinEventTracker:
             user32.TranslateMessage(ctypes.byref(msg))
             user32.DispatchMessageW(ctypes.byref(msg))
 
+        if pwr_hwnd:
+            try:
+                win32gui.DestroyWindow(pwr_hwnd)
+            except Exception:
+                pass
+            self._pwr_hwnd = None
+        if wnd_cls_atom:
+            try:
+                import win32api
+                win32gui.UnregisterClass(wnd_cls_atom, win32api.GetModuleHandle(None))
+            except Exception:
+                pass
         if h1:
             user32.UnhookWinEvent(h1)
         if h2:

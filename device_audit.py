@@ -25,9 +25,18 @@ USB_WPD_PREFIXES = ("USB\\", "USBSTOR\\", "SWD\\WPDBUSENUM\\")
 USB_IGNORE_KEYWORDS = ("ROOT_HUB", "USB\\VID_0000")
 
 
+_FRIENDLY_NAME_CACHE: Dict[str, str] = {}
+_FRIENDLY_NAME_LOCK = threading.Lock()
+
+
 def _lookup_device_friendly_name(dev_id: str) -> str:
-    """Read human-friendly device name from HKLM\\SYSTEM\\CurrentControlSet\\Enum (read-only)."""
+    """Read human-friendly device name from HKLM\\SYSTEM\\CurrentControlSet\\Enum (cached)."""
+    with _FRIENDLY_NAME_LOCK:
+        cached = _FRIENDLY_NAME_CACHE.get(dev_id)
+        if cached is not None:
+            return cached
     key_path = f"SYSTEM\\CurrentControlSet\\Enum\\{dev_id}"
+    found = dev_id
     try:
         with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key_path, 0, winreg.KEY_READ) as k:
             for field in ("FriendlyName", "DeviceDesc"):
@@ -38,24 +47,34 @@ def _lookup_device_friendly_name(dev_id: str) -> str:
                         if ";" in s:
                             s = s.rsplit(";", 1)[-1].strip()
                         if s:
-                            return s
+                            found = s
+                            break
                 except OSError:
                     continue
     except OSError:
         pass
-    return dev_id
+    with _FRIENDLY_NAME_LOCK:
+        if len(_FRIENDLY_NAME_CACHE) > 512:
+            _FRIENDLY_NAME_CACHE.clear()
+        _FRIENDLY_NAME_CACHE[dev_id] = found
+    return found
 
 
-def list_present_usb_wpd_devices() -> Dict[str, str]:
-    """Return {device_instance_id: friendly_name} for all present USB & MTP/WPD devices (~2ms)."""
-    cfg = ctypes.windll.cfgmgr32
-    size = wintypes.ULONG(0)
-    # CM_GETIDLIST_FILTER_PRESENT = 0x100
-    if cfg.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), None, 0x100) != 0 or size.value <= 1:
-        return {}
-    buf = ctypes.create_unicode_buffer(size.value)
-    if cfg.CM_Get_Device_ID_ListW(None, buf, size.value, 0x100) != 0:
-        return {}
+def list_present_usb_wpd_devices() -> Optional[Dict[str, str]]:
+    """Return {device_instance_id: friendly_name} for present USB & MTP/WPD devices, or None on API failure."""
+    try:
+        cfg = ctypes.windll.cfgmgr32
+        size = wintypes.ULONG(0)
+        # CM_GETIDLIST_FILTER_PRESENT = 0x100
+        if cfg.CM_Get_Device_ID_List_SizeW(ctypes.byref(size), None, 0x100) != 0:
+            return None
+        if size.value <= 1:
+            return {}
+        buf = ctypes.create_unicode_buffer(size.value)
+        if cfg.CM_Get_Device_ID_ListW(None, buf, size.value, 0x100) != 0:
+            return None
+    except Exception:
+        return None
     raw = ctypes.wstring_at(buf, size.value)
     devices: Dict[str, str] = {}
     for dev_id in raw.split("\x00"):
@@ -190,11 +209,12 @@ class MirrorEvidenceLog:
             except Exception:
                 pass
 
-    def clear(self) -> None:
+    def clear(self) -> bool:
         with self._lock:
             try:
                 if self.mirror_path.is_file():
                     atomic_write_text(self.mirror_path, "")
                     harden_private_file(self.mirror_path, hidden=True)
+                return (not self.mirror_path.is_file()) or (self.mirror_path.stat().st_size == 0)
             except Exception:
-                pass
+                return False

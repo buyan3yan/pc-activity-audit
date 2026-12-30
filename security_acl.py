@@ -215,24 +215,47 @@ def atomic_write_text(path: PathLike, text: str, encoding: str = "utf-8") -> Non
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 
-def is_autostart_enabled(task_name: str) -> bool:
-    """Return True if the Windows Scheduled Task `task_name` exists."""
+def query_autostart_state(task_name: str) -> tuple[Optional[bool], str]:
+    """Return (True/False/None, detail) for Scheduled Task `task_name`.
+
+    Distinguishes:
+    - (True, "已启用") when task exists and is not disabled
+    - (False, "未启用") when task does not exist or is disabled
+    - (None, reason) on timeout or query failure (so UI shows '未知' instead of false '未启用')
+    """
     tn = str(task_name or "").strip()
     if not tn:
-        return False
+        return (False, "未配置任务名")
     try:
         res = subprocess.run(
-            ["schtasks", "/Query", "/TN", tn],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+            ["schtasks", "/Query", "/TN", tn, "/FO", "LIST"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             creationflags=_CREATE_NO_WINDOW,
-            timeout=10,
+            timeout=6,
             check=False,
         )
-        return res.returncode == 0
+        if res.returncode == 0:
+            out_txt = (res.stdout or b"").decode("mbcs", errors="ignore").lower()
+            if "disabled" in out_txt or "已禁用" in out_txt:
+                return (False, "任务存在但已禁用")
+            return (True, "已启用")
+        err_txt = (res.stderr or b"").decode("mbcs", errors="ignore").strip()
+        # Standard "cannot find the file/path specified" -> task genuinely does not exist
+        if res.returncode == 1 and ("cannot find" in err_txt.lower() or "找不到" in err_txt or not err_txt):
+            return (False, "未启用")
+        return (None, f"查询异常 (code={res.returncode})")
+    except subprocess.TimeoutExpired:
+        return (None, "任务计划查询超时")
     except Exception as exc:
-        logger.debug("is_autostart_enabled check failed for %s: %s", tn, exc)
-        return False
+        logger.debug("query_autostart_state failed for %s: %s", tn, exc)
+        return (None, "任务计划查询失败")
+
+
+def is_autostart_enabled(task_name: str) -> bool:
+    """Return True if the Windows Scheduled Task `task_name` exists and is enabled."""
+    state, _ = query_autostart_state(task_name)
+    return state is True
 
 
 def _get_current_user_sid_str() -> str:

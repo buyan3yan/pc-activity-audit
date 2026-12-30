@@ -1,97 +1,98 @@
-# PC Activity Audit · Local-Only Windows Security Audit Console
+# PC Activity Audit
 
 [简体中文](README.md) | **English**
 
-**PC Activity Audit** is a local-only personal Windows security audit and anti-tamper activity recorder. Built with a decoupled **low-priority headless collector (`PCActivityAuditCollector.exe`) + native PySide6 desktop console (`PCActivityAudit.exe`)** architecture, it helps Windows PC owners verify whether someone accessed their unattended machine, when it was unlocked, which files or external drives were touched, and optionally capture an encrypted webcam snapshot—all strictly offline with minimal resource overhead.
+PC Activity Audit is a local-only activity auditing and encrypted self-inspection utility for Windows 10 and Windows 11. It uses a two-process design consisting of a low-priority background collector (`PCActivityAuditCollector.exe`) and a native PySide6 desktop console (`PCActivityAudit.exe`). It is designed for PC owners who want a transparent, offline record of workstation unlocks, active window usage, file operations, USB/MTP device attachments, encrypted differential screen frames, and optional webcam snapshots while away from their desk.
 
 > [!CAUTION]
-> **Important Safety Warning & Legal Use Notice (Read Before Use)**
-> 1. **Authorized Devices Only**: This software is strictly intended for **Windows PCs that you personally own or have explicit prior written authorization and informed consent to audit**. Unauthorized surveillance, covert monitoring of others, or any violation of applicable privacy laws is strictly prohibited; users bear sole legal responsibility.
-> 2. **Transparent Utility, Never Stealth Spyware**: Hard-enforced by automated privacy tests—**ZERO keylogging, ZERO clipboard text/password reading, ZERO network communication or telemetry, ZERO plaintext image files on disk**. The installer enforces a mandatory Security Warning & Informed Consent gate before writing any files, and the desktop app provides a visible tray indicator with simple binary ON/OFF recording controls.
-> 3. **Unsigned Installer Notice**: Prebuilt `PCActivityAudit-Setup.exe` assets on GitHub Releases are **unsigned** (no commercial code-signing certificate) and may trigger Windows SmartScreen or heuristic antivirus alerts. Always verify `SHA256SUMS.txt` or build directly from source using `packaging/build_installer.py`.
-> 4. Please review **[SAFETY_AND_LEGAL_NOTICE.md](SAFETY_AND_LEGAL_NOTICE.md)** and **[SECURITY.md](SECURITY.md)** in full before installation.
+> Read [SAFETY_AND_LEGAL_NOTICE.md](SAFETY_AND_LEGAL_NOTICE.md) and [SECURITY.md](SECURITY.md) before downloading, building, or running this software.
+>
+> 1. **Authorized devices only**: Install and run this software solely on Windows PCs that you personally own or have explicit prior written authorization and informed consent to audit. Users bear sole legal responsibility for compliance with applicable laws.
+> 2. **No stealth or covert behavior**: The installer enforces a mandatory Security Warning and Informed Consent step before writing any files, displays an explicit tray indicator and recording ON/OFF control at runtime, and provides standard uninstallation through Windows Settings.
+> 3. **Unsigned release binaries**: Prebuilt installers and upgrade packages on GitHub Releases are unsigned and may trigger Windows SmartScreen or heuristic antivirus warnings. Always verify `SHA256SUMS.txt` or build directly from source.
 
 ---
 
-## Hard Privacy Invariants (Enforced by Automated Tests)
+## Privacy and Security Boundaries
 
-Every product Python file is continuously audited by [tests/test_hooks_and_privacy.py](tests/test_hooks_and_privacy.py):
+Automated static and behavioral checks in [tests/test_hooks_and_privacy.py](tests/test_hooks_and_privacy.py) enforce the following constraints across product code:
 
-1. **Zero Keylogging**: No `WH_KEYBOARD`, `WH_KEYBOARD_LL`, `GetAsyncKeyState`, or raw keystroke capture hooks exist anywhere in the codebase.
-2. **Zero Clipboard Text / Password Reading**: Clipboard auditing inspects `CF_HDROP` (copied file path lists) exclusively—never `CF_TEXT`, `CF_UNICODETEXT`, or `CF_OEMTEXT`.
-3. **Zero Network Footprint**: No embedded HTTP server, no browser web template, no open TCP/UDP ports, and zero external network/telemetry requests. Collector-to-GUI IPC uses a local Windows Named Pipe protected by a current-user SID + `SYSTEM` DACL.
-4. **Zero Plaintext Image Storage**: The background collector only loads the $32$-byte `X25519` public key (`vault_pub.key`). All differential screen frames and webcam snapshots are encrypted strictly in RAM (`X25519 + HKDF-SHA256 + AES-256-GCM`) before atomic `.jenc` writes; before the vault is initialized, plaintext `.jpg` writes are refused.
-5. **Privacy-Window Auto-Skip**: Screen capture automatically skips password managers (KeePass, 1Password, Bitwarden, Enpass), private/incognito browser windows, and online banking titles.
+1. **No keystroke logging**: No `WH_KEYBOARD`, `WH_KEYBOARD_LL`, `GetAsyncKeyState`, or similar keyboard hooks exist in the codebase. Idle duration is read only via `GetLastInputInfo`.
+2. **No background clipboard text reading**: The background clipboard monitor inspects `CF_HDROP` copied file path lists exclusively and never reads `CF_TEXT`, `CF_UNICODETEXT`, or `CF_OEMTEXT`. Clipboard text interaction in the desktop console occurs only on explicit user actions (pasting into password fields or clicking Copy Master Key, which automatically clears the clipboard after $60\text{ s}$ if unchanged).
+3. **Strictly offline**: No local HTTP server, web frontend, listening TCP/UDP socket, external network library, or telemetry code is present. Collector-to-console communication uses a local Windows Named Pipe protected by a current-user SID and `SYSTEM` DACL.
+4. **In-RAM image encryption before disk write**: The collector only loads the $32$-byte `X25519` public key (`vault_pub.key`). Differential screen frames and camera snapshots are encrypted in RAM (`X25519 + HKDF-SHA256 + AES-256-GCM`) and written atomically as `.jenc` files. Plaintext `.jpg` output is refused until the vault is initialized.
+5. **Multi-monitor privacy window skipping**: Before capturing a screen frame, the collector enumerates all visible, non-minimized, non-cloaked top-level windows across all connected monitors (`EnumWindows` + `DWMWA_CLOAKED`). Password managers (KeePass, 1Password, Bitwarden, Enpass) and online banking titles are always skipped. Skipping private/incognito browser windows (`InPrivate`, `Incognito`, `无痕`) is enabled by default and can be toggled in Settings.
 
 ---
 
-## Architecture Overview
+## Architecture
 
 ```mermaid
 flowchart LR
-    subgraph Collector["Background Collector (PCActivityAuditCollector.exe · BelowNormal)"]
-        C1["Window / Lock / Sleep / Process Timeline"]
-        C2["SetWinEventHook Folders + Recent Files + CF_HDROP"]
-        C3["USB Storage / MTP Phone + Dynamic Drive Watcher"]
-        C4["Dual-Screen Diff Capture + Native Media Foundation Camera"]
+    subgraph Collector["Background Collector (PCActivityAuditCollector.exe)"]
+        C1["Window, Lock & Power-Broadcast Monitoring"]
+        C2["Explorer Folders, Recent Files & CF_HDROP"]
+        C3["USB Storage, MTP Devices & File Watcher"]
+        C4["Multi-Monitor Privacy Check, Diff Screen & Media Foundation Camera"]
         C5["In-RAM Public-Key Encryption (X25519 + AES-256-GCM)"]
         C1 & C2 & C3 & C4 --> C5
     end
 
-    subgraph Vault["Protected Local Vault (Protected NTFS ACL · 7 Days / 20 GB)"]
-        V1["audit.db (SQLite WAL · user_version=2)"]
+    subgraph Vault["Local Encrypted Vault (NTFS ACL)"]
+        V1["audit.db (SQLite WAL)"]
         V2["frames/YYYY-MM-DD/HH/*.jenc"]
         V3["camera/YYYY-MM-DD/*.jenc"]
-        V4["vault_pub.key + vault_master.json + PV2 DPAPI PIN"]
+        V4["vault_pub.key + vault_master.json + PV2 DPAPI"]
     end
 
-    subgraph GUI["Native Desktop Console (PCActivityAudit.exe · PySide6)"]
-        G1["Two-Tier Vault Gate (Master Key / 4-Digit PIN)"]
-        G2["Timeline Replay · Alerts · Visitor Camera · Screen Stats"]
-        G3["Ctrl+K Global Search · Binary ON/OFF & Autostart · System Tray"]
+    subgraph GUI["Desktop Console (PCActivityAudit.exe · PySide6)"]
+        G1["Two-Tier Vault Gate"]
+        G2["Replay, Security Alerts, Camera Gallery & Screen Stats"]
+        G3["Ctrl+K Search, Custom Retention Settings & System Tray"]
     end
 
-    C5 -- "Ciphertext & Events Only" --> Vault
-    GUI <-- "Local Named Pipe IPC (User-SID DACL)" --> Collector
-    Vault -- "?mode=ro + In-RAM QPixmap Decrypt" --> GUI
+    C5 -- "Ciphertext & Audit Events" --> Vault
+    GUI <-- "Local Named Pipe IPC" --> Collector
+    Vault -- "Read-Only SQLite & In-RAM Decrypt" --> GUI
 ```
 
 ---
 
-## Key Features
+## Key Capabilities
 
-- **Comprehensive Local Activity Auditing (Zero Keylogging)**:
-  - 1-second foreground window & active-time tracking, screen lock/unlock vs. short UAC distinction, sleep/hibernate wake detection, process launch diffing, and native `win32evtlog` System/Security event synchronization.
-  - Millisecond File Explorer folder navigation (`SetWinEventHook` + COM), Windows `Recent` read-only file-open auditing, `watchdog` monitoring on user Desktop/Documents/Downloads and dynamically mounted USB drives, `CF_HDROP` file-copy auditing, and `cfgmgr32` USB/MTP phone plug/unplug alerts.
-- **Low-Overhead Dual-Screen Recorder & Native Anti-Tamper Webcam**:
-  - Differential screen capture pauses automatically during idle and lock states (`~50 MB` resident RAM, `BelowNormal` priority).
-  - Zero-dependency Windows Media Foundation RGB webcam capture (no OpenCV required; automatically skips IR/Windows Hello cameras, yields politely if another app is using the webcam via Windows `ConsentStore`, and releases hardware in `< 1 s`).
-  - **Fully Customizable Timing & Per-Trigger Switches** (hot-reloaded with zero restart): inactivity resume threshold ($0.5 \sim 240$ min), anti-spam cooldown ($10 \sim 3600$ s), minimum lock duration ($0 \sim 3600$ s), and independent toggles for idle resume, unlock/wake, USB/MTP plug-in, and 5-wrong-PIN fuse.
-- **Two-Tier Cryptographic Drop-Box Vault & Emergency Purge**:
-  - **Tier 1 · Long Master Key ($\ge 12$ chars)**: `PBKDF2-HMAC-SHA256` ($600,000$ iterations) + `AES-256-GCM` protects the `X25519` private key; 5 failed attempts enforce a reboot-persistent $60\text{ s}$ lockout in SQLite `meta`.
-  - **Tier 2 · 4-Digit Quick PIN (`PV2` + Windows DPAPI)**: Fast daily unlock with 15-minute auto-relock; tamper-resistant fail counter sealed inside the DPAPI blob—5 consecutive wrong PINs wipe the DPAPI cache and snap a webcam photo.
-  - **Deep Lock & Master-Key Emergency Purge**: Instantly revoke quick PIN cache for travel/absence, or verify Master Key to physically delete all `.jenc` files, `VACUUM` SQLite, and wipe the mirror log.
-- **Minimalist Native Desktop UI (Apple macOS Aesthetic)**:
-  - Light mode default with 1-click Dark mode toggle, Timeline Replay ($1\times \sim 10\times$ with anomaly jump), 7-Day Security Alerts, Visitor Camera Gallery (1-click jump to exact screen replay timestamp), 24-Hour Screen Time Stats, `Ctrl+K` global search, and simple binary ON/OFF recording & logon auto-start switches.
+- **Activity, file, and device auditing**: Tracks foreground windows with monotonic timestamps, distinguishes full screen unlocks and sleep wakes from brief secure-desktop flashes, monitors File Explorer folders (`SetWinEventHook` + COM), Windows `Recent` files, `watchdog` folder events, `CF_HDROP` file copies, USB/MTP attachments (`cfgmgr32`), `WM_POWERBROADCAST` S0ix/S3 wakes, and forward-seek Windows `System`/`Security` Event Log sync.
+- **Low-overhead differential screen capture and native webcam audit**: Captures frames only on visible screen changes or key events with static-screen sampling backoff. Uses native Windows Media Foundation RGB capture (no OpenCV), skips IR/Windows Hello devices, yields when another app holds the webcam via `ConsentStore`, and exposes hot-reloaded timing/trigger settings.
+- **Two-tier cryptographic vault**: Tier-1 Recovery Master Key ($\ge 12$ chars, `PBKDF2-HMAC-SHA256` with $600,000$ iterations + `AES-256-GCM`, reboot-persistent $60\text{ s}$ lockout after 5 failures) and Tier-2 4-digit Quick PIN (`PV2` Windows DPAPI blob with sealed failure counter, 15-minute idle auto-lock, 5-failure wipe and camera capture). Supports Deep Lock and Master-Key verified data purge.
+- **Customizable storage retention and capacity guard (v3.0.0)**: Configure retention period ($1\text{–}365$ days, default $7$) and capacity cap ($1\text{–}500\text{ GiB}$, default $20\text{ GiB}$, binary $1024^3$ bytes) live in Settings without restarting. Pruning runs every $5$ minutes (removing expired day folders, expired files inside boundary days, and oldest hourly buckets from $95\%$ down to $88\%$). If disk usage remains over cap or free drive space drops below $2\text{ GiB}$, new image/camera writes pause automatically with a UI warning banner while text audit events continue.
+- **Native PySide6 desktop console**: Light and Dark themes, Timeline Replay with `QListView` model/delegate rendering, SQLite keyset pagination, cached static timeline layer, Security Alerts with full SQL KPI counts, Camera Gallery, 24-hour Screen Time Statistics with cross-hour span clipping, and `Ctrl+K` search.
 
 ---
 
-## Installation & Quick Start
+## Installation and Upgrade
 
-### Option 1: Self-Contained Windows Installer (Recommended, No Python Required)
+### Fresh Install
 
-1. Download **`PCActivityAudit-Setup.exe`** and **`SHA256SUMS.txt`** from the latest `v2.0.0` GitHub Release.
-2. **Verify SHA-256 checksum** in PowerShell before running:
+1. Download `PCActivityAudit-Setup-v3.0.0.exe` and `SHA256SUMS.txt` from the GitHub Releases page.
+2. Verify the checksum in PowerShell:
    ```powershell
-   Get-FileHash .\PCActivityAudit-Setup.exe -Algorithm SHA256
+   Get-FileHash .\PCActivityAudit-Setup-v3.0.0.exe -Algorithm SHA256
    ```
-3. Run `PCActivityAudit-Setup.exe`:
-   - Because the open-source installer is unsigned, Windows SmartScreen may show an unknown publisher prompt. After verifying `SHA256SUMS.txt`, click **More info → Run anyway** (or build directly from source below).
-   - Review and explicitly accept the mandatory **Security Warning & Informed Consent** page; declining exits cleanly with zero files written.
-   - Choose your installation folder (default `%LOCALAPPDATA%\PCActivityAudit`), Vault data folder (default `{app}\Vault`), and whether to enable silent logon auto-start.
-4. Launch **PC Activity Audit** from the Start Menu and initialize your **Tier-1 Master Key** (back it up offline—there is zero recovery backdoor) and **4-digit Quick PIN**.
+3. Run `PCActivityAudit-Setup-v3.0.0.exe`, review and accept the Informed Consent gate, and choose the install path (default `%LOCALAPPDATA%\PCActivityAudit`) and vault path (default `{app}\Vault`).
+4. Launch **PC Activity Audit** and initialize your Recovery Master Key (back it up offline; no recovery backdoor exists) and 4-digit Quick PIN.
 
-### Option 2: Run or Build from Source (Windows 10/11 x64, Python 3.12+)
+### Upgrading from v2.0.0
+
+Existing `v2.0.0` users can download the lightweight **`PCActivityAudit-Upgrade-v3.0.0.exe`** (~10 MB) instead of re-downloading the full Qt/Python runtime:
+
+1. Verify `PCActivityAudit-Upgrade-v3.0.0.exe` against `SHA256SUMS.txt`.
+2. Run the upgrader. It detects the existing installation, validates the installed runtime, creates a read-only `SHA-256` backup of binaries, `config.json`, and `audit.db`, replaces updated files while preserving your vault and keys, and automatically rolls back on verification failure.
+3. The full `PCActivityAudit-Setup-v3.0.0.exe` also supports in-place upgrades if the base runtime is missing or damaged.
+
+---
+
+## Running and Building from Source
+
+Requires Windows 10/11 x64 and Python 3.12+:
 
 ```powershell
 # 1. Create an isolated virtual environment
@@ -99,24 +100,27 @@ python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 
-# 2. Run the full 41-test automated verification suite (strictly isolated in tmp_path)
+# 2. Run the automated test suite (isolated temp directories only)
 .\.venv\Scripts\python.exe -m pytest -v tests/
 
-# 3. Clean-room installer build (requires Inno Setup 6; use a neutral build root to avoid user paths in .pyc)
+# 3. Clean-room build of full installer + lightweight upgrader + SHA256SUMS.txt (requires Inno Setup 6)
 D:\_pca_build\venv\Scripts\python.exe packaging\build_installer.py --build-root D:\_pca_build
 
-# 4. Run repository + binary Zero-PII verification and isolated sandbox install/uninstall check
+# 4. Run Zero-PII scan and isolated Windows sandbox verification
 D:\_pca_build\venv\Scripts\python.exe scripts\verify_zero_pii.py `
   --stage D:\_pca_build\src --dist dist --inno-stage D:\_pca_build\inno_stage `
-  --installer dist\PCActivityAudit-Setup.exe --check-repo .
-D:\_pca_build\venv\Scripts\python.exe scripts\verify_sandbox.py --installer dist\PCActivityAudit-Setup.exe
+  --installer dist\PCActivityAudit-Setup-v3.0.0.exe `
+  --upgrader dist\PCActivityAudit-Upgrade-v3.0.0.exe --check-repo .
+D:\_pca_build\venv\Scripts\python.exe scripts\verify_sandbox.py `
+  --installer dist\PCActivityAudit-Setup-v3.0.0.exe `
+  --upgrader dist\PCActivityAudit-Upgrade-v3.0.0.exe
 ```
 
 ---
 
-## Optional: Enable Lock-Screen Failed Password Auditing (Event 4625)
+## Optional: Lock-Screen Failed Password Auditing (Event 4625)
 
-Windows restricts standard users from reading the `Security` Event Log by default. To audit failed lock-screen password attempts (Event `4625`), the device owner may optionally run once in an **Administrator Command Prompt** and sign out/reboot:
+Windows restricts standard users from reading the `Security` Event Log. If you want to log failed lock-screen password attempts (Event `4625`), run the following once in an **Administrator Command Prompt** and sign out or reboot (the app never elevates automatically):
 
 ```cmd
 powershell -Command "Add-LocalGroupMember -SID S-1-5-32-573 -Member $env:USERNAME"
@@ -128,14 +132,15 @@ auditpol /set /subcategory:"{0CCE921C-69AE-11D9-BED3-505054503030}" /success:ena
 
 ## Uninstallation
 
-Uninstall via **Windows Settings → Apps → Installed apps** or run `unins000.exe` in the install directory. The uninstaller stops running processes and removes binaries, `_internal\`, shortcuts, and the scheduled task while preserving your encrypted Vault by default (pass `/PURGEVAULT` to also remove the Vault directory).
+Uninstall through **Windows Settings → Apps → Installed apps** or run `unins000.exe` inside the installation directory. Running processes, binaries, shortcuts, and the scheduled task are removed while your encrypted vault is preserved by default. Passing `/PURGEVAULT` removes managed vault files only after verifying the `.pca_vault_marker` ownership file and rejecting root or user-profile directories.
 
 ---
 
-## Documentation, Benchmarks & License
+## Documentation and License
 
-- Architecture review & empirical before/after benchmarks: [REVIEW_REPORT.md](REVIEW_REPORT.md)
-- Safety Warning & Legal Notice: [SAFETY_AND_LEGAL_NOTICE.md](SAFETY_AND_LEGAL_NOTICE.md)
-- Security Policy & Vulnerability Reporting: [SECURITY.md](SECURITY.md)
-- Release history: [CHANGELOG.md](CHANGELOG.md)
-- Licensed under the **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**. Third-party dependencies—including dynamically linked **PySide6-Essentials / Qt 6 (LGPL-3.0)**—are documented in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
+- v3.0.0 external review audit, fixes, rebuttals, and Windows benchmarks: [docs/REVIEW_RESPONSE_v3.md](docs/REVIEW_RESPONSE_v3.md)
+- Earlier architecture review and benchmarks: [REVIEW_REPORT.md](REVIEW_REPORT.md)
+- Safety Warning and Legal Notice: [SAFETY_AND_LEGAL_NOTICE.md](SAFETY_AND_LEGAL_NOTICE.md)
+- Security Policy: [SECURITY.md](SECURITY.md)
+- Changelog: [CHANGELOG.md](CHANGELOG.md)
+- Licensed under **[GNU General Public License v3.0 (GPL-3.0)](LICENSE)**. Third-party notices including **PySide6-Essentials / Qt 6 (LGPL-3.0)** are listed in [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
