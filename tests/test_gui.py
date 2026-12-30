@@ -213,12 +213,24 @@ def test_gui_recording_and_autostart_controls(
     gui_pkg.set_recording_enabled(True, db_path)
     assert gui_pkg.is_recording_enabled(db_path) is True
 
-    # 2. SettingsDialog binary recording + autostart toggle wiring (mocked host calls)
+    # 2. SettingsDialog binary recording + autostart toggle wiring (stateful R01-honest mocks)
     task_calls = []
+    collector_running = [True]
     monkeypatch.setattr(gui_pkg, "is_test_or_offscreen", lambda: False)
-    monkeypatch.setattr(gui_pkg, "is_collector_running", lambda: False)
-    monkeypatch.setattr(gui_pkg, "pipe_call", lambda *a, **kw: {"ok": True})
-    monkeypatch.setattr(gui_pkg.subprocess, "Popen", lambda *a, **kw: None)
+    monkeypatch.setattr(gui_pkg, "is_collector_running", lambda: collector_running[0])
+
+    def _fake_pipe(payload, timeout=4.0):
+        if payload.get("cmd") == "shutdown":
+            collector_running[0] = False
+        return {"ok": True}
+
+    def _fake_popen(*a, **kw):
+        collector_running[0] = True
+        return None
+
+    monkeypatch.setattr(gui_pkg, "pipe_call", _fake_pipe)
+    monkeypatch.setattr(gui_pkg.subprocess, "Popen", _fake_popen)
+    monkeypatch.setattr(security_acl, "query_autostart_state", lambda tn: (False, "未启用"))
     monkeypatch.setattr(security_acl, "is_autostart_enabled", lambda tn: False)
     monkeypatch.setattr(
         security_acl,
@@ -232,21 +244,21 @@ def test_gui_recording_and_autostart_controls(
     )
 
     import gui.dialogs as dialogs_mod
-    monkeypatch.setattr(dialogs_mod, "is_collector_running", lambda: False)
+    monkeypatch.setattr(dialogs_mod, "is_collector_running", lambda: collector_running[0])
 
     dlg = SettingsDialog(status_snapshot={})
-    _wait_until(app, lambda: not dlg._loading_runtime_toggles)
+    _wait_until(app, lambda: dlg._runtime_toggles_ready)
 
     rec_signals = []
     dlg.recordingToggled.connect(lambda val: rec_signals.append(val))
 
-    # Toggle recording OFF -> persists "0" in meta
+    # Toggle recording OFF -> persists "0" in meta & verifies real exit
     dlg.chk_recording.setChecked(False)
     _wait_until(app, lambda: dlg.chk_recording.isEnabled() and len(rec_signals) == 1)
     assert rec_signals == [False]
     assert gui_pkg.is_recording_enabled(db_path) is False
 
-    # Toggle recording ON -> persists "1" in meta
+    # Toggle recording ON -> persists "1" in meta & verifies real launch
     dlg.chk_recording.setChecked(True)
     _wait_until(app, lambda: dlg.chk_recording.isEnabled() and len(rec_signals) == 2)
     assert rec_signals == [False, True]

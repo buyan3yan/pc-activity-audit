@@ -13,7 +13,20 @@ ROOT_DIR = Path(__file__).resolve().parent.parent
 
 
 def _product_python_files() -> list[Path]:
-    skip_dirs = {".git", "__pycache__", "tests", "scripts", "packaging", "dist", "build", ".pytest_cache"}
+    skip_dirs = {
+        ".git",
+        ".venv",
+        "venv",
+        "env",
+        "site-packages",
+        "__pycache__",
+        "tests",
+        "scripts",
+        "packaging",
+        "dist",
+        "build",
+        ".pytest_cache",
+    }
     out: list[Path] = []
     for p in ROOT_DIR.rglob("*.py"):
         if any(part in skip_dirs for part in p.parts):
