@@ -2,8 +2,6 @@
 
 [简体中文](README.md) | **English**
 
-> **100% Local-Only · Pure Native Windows Desktop App (PySide6) · Zero Open Network Ports & Zero Telemetry · Asymmetric Two-Tier Drop-Box Vault · 7-Day / 20 GB Rolling Retention · GNU GPL v3.0**
-
 **PC Activity Audit** is a local-only personal Windows security audit and anti-tamper activity recorder. Built with a decoupled **low-priority headless collector (`PCActivityAuditCollector.exe`) + native PySide6 desktop console (`PCActivityAudit.exe`)** architecture, it helps Windows PC owners verify whether someone accessed their unattended machine, when it was unlocked, which files or external drives were touched, and optionally capture an encrypted webcam snapshot—all strictly offline with minimal resource overhead.
 
 > [!CAUTION]
