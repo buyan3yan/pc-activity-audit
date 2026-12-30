@@ -1,8 +1,8 @@
-"""View 3: Visitor Camera Gallery with RAM-only .jenc thumbnail decoding & custom trigger actions."""
+"""View 3: Visitor Camera Gallery (bounded lazy visible thumbnails + R14 safe deletion)."""
 from __future__ import annotations
 
 from collections import OrderedDict
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 import weakref
 
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -32,6 +32,8 @@ CAM_TRIG_BADGE_COLORS = {
     "manual_test": "rgba(28, 28, 30, 196)",
 }
 
+_MAX_CONCURRENT_THUMBS = 4
+
 
 class _ThumbLabel(QtWidgets.QLabel):
     clicked = QtCore.Signal()
@@ -41,8 +43,10 @@ class _ThumbLabel(QtWidgets.QLabel):
         self.setFixedHeight(168)
         self.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        self.setStyleSheet("background-color: #111113; border-top-left-radius: 14px; border-top-right-radius: 14px; color: #A1A1A6;")
-        self.setText("正在解密...")
+        self.setStyleSheet(
+            "background-color: #111113; border-top-left-radius: 14px; border-top-right-radius: 14px; color: #A1A1A6;"
+        )
+        self.setText("等待加载...")
 
     def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:
         if event.button() == QtCore.Qt.MouseButton.LeftButton:
@@ -65,6 +69,9 @@ class CameraView(QtWidgets.QWidget):
         self._thumb_cache: OrderedDict[str, QtGui.QPixmap] = OrderedDict()
         self._render_gen: int = 0
         self._cols: int = 3
+        self._thumb_in_flight: int = 0
+        self._pending_thumbs: List[Tuple[QtWidgets.QFrame, _ThumbLabel, str]] = []
+        self._queued_rels: set[str] = set()
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -74,6 +81,7 @@ class CameraView(QtWidgets.QWidget):
         self.scroll = QtWidgets.QScrollArea()
         self.scroll.setWidgetResizable(True)
         self.scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self.scroll.verticalScrollBar().valueChanged.connect(self._schedule_visible_thumbs)
 
         content = QtWidgets.QWidget()
         content.setObjectName("ScrollContent")
@@ -81,14 +89,13 @@ class CameraView(QtWidgets.QWidget):
         cl.setContentsMargins(26, 22, 26, 30)
         cl.setSpacing(14)
 
-        # Header
         head = QtWidgets.QHBoxLayout()
         head.setSpacing(12)
         title_col = QtWidgets.QVBoxLayout()
         title_col.setSpacing(3)
         h1 = QtWidgets.QLabel("摄像头抓拍")
         h1.setObjectName("TitleH1")
-        self.lbl_summary = QtWidgets.QLabel("近 7 天全链路加密抓拍记录 · 点击缩略图可放大查看或定位当时屏幕画面")
+        self.lbl_summary = QtWidgets.QLabel("加密抓拍记录 · 点击缩略图可放大查看或定位当时屏幕画面")
         self.lbl_summary.setObjectName("MutedLabel")
         self.lbl_summary.setWordWrap(True)
         title_col.addWidget(h1)
@@ -103,7 +110,6 @@ class CameraView(QtWidgets.QWidget):
         head.addWidget(self.btn_test_now)
         cl.addLayout(head)
 
-        # Filter Bar
         flt_row = QtWidgets.QHBoxLayout()
         seg_box = QtWidgets.QFrame()
         seg_box.setObjectName("SegBox")
@@ -132,7 +138,6 @@ class CameraView(QtWidgets.QWidget):
         flt_row.addWidget(self.lbl_count)
         cl.addLayout(flt_row)
 
-        # Grid Container
         self.grid_host = QtWidgets.QWidget()
         self.grid_layout = QtWidgets.QGridLayout(self.grid_host)
         self.grid_layout.setContentsMargins(0, 0, 0, 0)
@@ -152,6 +157,8 @@ class CameraView(QtWidgets.QWidget):
         if new_cols != self._cols:
             self._cols = new_cols
             self._render_grid()
+        else:
+            self._schedule_visible_thumbs()
 
     def set_theme_colors(self, colors: Dict[str, str]) -> None:
         self._colors = colors
@@ -163,8 +170,15 @@ class CameraView(QtWidgets.QWidget):
 
     def clear_cache(self) -> None:
         self._render_gen += 1
+        self._pending_thumbs.clear()
+        self._queued_rels.clear()
         self._thumb_cache.clear()
         self._clear_grid_widgets()
+
+    def clear_data(self) -> None:
+        self._photos = []
+        self.clear_cache()
+        self.lbl_count.setText("0 项抓拍")
 
     def update_settings_summary(self, cfg: Dict[str, Any]) -> None:
         if not cfg:
@@ -196,9 +210,18 @@ class CameraView(QtWidgets.QWidget):
             if w is not None:
                 w.deleteLater()
 
+    @staticmethod
+    def _is_alive(obj: Optional[QtCore.QObject]) -> bool:
+        if obj is None:
+            return False
+        if shiboken6 is not None:
+            return bool(shiboken6.isValid(obj))
+        return True
+
     def _render_grid(self) -> None:
         self._render_gen += 1
-        gen = self._render_gen
+        self._pending_thumbs.clear()
+        self._queued_rels.clear()
         self._clear_grid_widgets()
 
         items = [p for p in self._photos if self._filter == "all" or p.get("trigger") == self._filter]
@@ -216,22 +239,15 @@ class CameraView(QtWidgets.QWidget):
             return
 
         cols = max(1, self._cols)
-        cam_root = get_data_paths()["camera_dir"].resolve()
-        priv = self._priv_raw
-
         for idx, p in enumerate(items):
             r = idx // cols
             c = idx % cols
-            card = self._build_photo_card(p, priv, cam_root, gen)
+            card = self._build_photo_card(p)
             self.grid_layout.addWidget(card, r, c)
 
-    def _build_photo_card(
-        self,
-        p: Dict[str, Any],
-        priv: Optional[bytes],
-        cam_root: Any,
-        gen: int,
-    ) -> QtWidgets.QFrame:
+        QtCore.QTimer.singleShot(0, self._schedule_visible_thumbs)
+
+    def _build_photo_card(self, p: Dict[str, Any]) -> QtWidgets.QFrame:
         card = QtWidgets.QFrame()
         card.setObjectName("PhotoCard")
         card.setMinimumWidth(250)
@@ -297,14 +313,50 @@ class CameraView(QtWidgets.QWidget):
 
         vl.addWidget(body)
 
-        # RAM-only thumbnail decode
         cached = self._thumb_cache.get(rel)
         if cached is not None:
             self._thumb_cache.move_to_end(rel)
             self._apply_thumb(thumb, cached)
-        elif priv is not None:
-            def _decode_thumb():
-                target = (cam_root / rel).resolve()
+        elif self._priv_raw is not None:
+            self._pending_thumbs.append((card, thumb, rel))
+
+        return card
+
+    def _schedule_visible_thumbs(self) -> None:
+        if self._priv_raw is None or not self._pending_thumbs:
+            return
+        vp = self.scroll.viewport()
+        vp_rect = QtCore.QRect(0, -260, max(300, vp.width()), max(400, vp.height()) + 520)
+
+        # Pick cards intersecting expanded viewport first (lazy viewport decoding!)
+        ready_indices: List[int] = []
+        for idx, (card, thumb, rel) in enumerate(self._pending_thumbs):
+            if not self._is_alive(card) or not self._is_alive(thumb):
+                continue
+            if rel in self._queued_rels:
+                continue
+            pos = card.mapTo(vp, QtCore.QPoint(0, 0))
+            card_rect = QtCore.QRect(pos, card.size())
+            if card_rect.intersects(vp_rect) or idx < 8:
+                ready_indices.append(idx)
+
+        gen = self._render_gen
+        cam_root = get_data_paths()["camera_dir"].resolve()
+        priv = self._priv_raw
+
+        for idx in ready_indices:
+            if self._thumb_in_flight >= _MAX_CONCURRENT_THUMBS:
+                break
+            card, thumb, rel = self._pending_thumbs[idx]
+            if rel in self._queued_rels or not self._is_alive(thumb):
+                continue
+            self._queued_rels.add(rel)
+            self._thumb_in_flight += 1
+            thumb.setText("正在解密...")
+            thumb_ref = weakref.ref(thumb)
+
+            def _decode_thumb(r_rel=rel):
+                target = (cam_root / r_rel).resolve()
                 target.relative_to(cam_root)
                 if not target.is_file():
                     return None
@@ -315,44 +367,46 @@ class CameraView(QtWidgets.QWidget):
                     img = QtGui.QImage.fromData(jpg_bytes)
                 if img.isNull():
                     return None
-                return img.scaled(420, 236, QtCore.Qt.AspectRatioMode.KeepAspectRatioByExpanding, QtCore.Qt.TransformationMode.SmoothTransformation)
+                return img.scaled(
+                    420,
+                    236,
+                    QtCore.Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                    QtCore.Qt.TransformationMode.SmoothTransformation,
+                )
 
-            thumb_ref = weakref.ref(thumb)
+            def _after(r_rel=rel):
+                self._thumb_in_flight = max(0, self._thumb_in_flight - 1)
+                self._pending_thumbs = [item for item in self._pending_thumbs if item[2] != r_rel]
+                self._queued_rels.discard(r_rel)
+                if gen == self._render_gen:
+                    self._schedule_visible_thumbs()
 
-            def _is_thumb_alive(obj: Optional[_ThumbLabel]) -> bool:
-                if obj is None:
-                    return False
-                if shiboken6 is not None:
-                    return bool(shiboken6.isValid(obj))
-                return True
+            def _done(img: Optional[QtGui.QImage], ref=thumb_ref, r_rel=rel):
+                lbl = ref()
+                if gen == self._render_gen and self._priv_raw is not None and self._is_alive(lbl):
+                    try:
+                        if img is None or img.isNull():
+                            lbl.setText("无法解密图像")
+                        else:
+                            pm = QtGui.QPixmap.fromImage(img)
+                            self._thumb_cache[r_rel] = pm
+                            while len(self._thumb_cache) > 64:
+                                self._thumb_cache.popitem(last=False)
+                            self._apply_thumb(lbl, pm)
+                    except RuntimeError:
+                        pass
+                _after(r_rel)
 
-            def _done(img: Optional[QtGui.QImage]):
-                lbl = thumb_ref()
-                if gen != self._render_gen or not _is_thumb_alive(lbl):
-                    return
-                try:
-                    if img is None or img.isNull():
-                        lbl.setText("无法解密图像")
-                        return
-                    pm = QtGui.QPixmap.fromImage(img)
-                    self._thumb_cache[rel] = pm
-                    while len(self._thumb_cache) > 64:
-                        self._thumb_cache.popitem(last=False)
-                    self._apply_thumb(lbl, pm)
-                except RuntimeError:
-                    pass
-
-            def _err(_msg: str):
-                lbl = thumb_ref()
-                if gen == self._render_gen and _is_thumb_alive(lbl):
+            def _err(_msg: str, ref=thumb_ref, r_rel=rel):
+                lbl = ref()
+                if gen == self._render_gen and self._is_alive(lbl):
                     try:
                         lbl.setText("解密失败")
                     except RuntimeError:
                         pass
+                _after(r_rel)
 
             run_in_worker(_decode_thumb, _done, _err)
-
-        return card
 
     @staticmethod
     def _apply_thumb(lbl: _ThumbLabel, pm: QtGui.QPixmap) -> None:
@@ -368,6 +422,7 @@ class CameraView(QtWidgets.QWidget):
         priv = self._priv_raw
         if priv is None:
             return
+        gen = self._render_gen
         cam_root = get_data_paths()["camera_dir"].resolve()
 
         def _work():
@@ -379,6 +434,8 @@ class CameraView(QtWidgets.QWidget):
             return img if not img.isNull() else QtGui.QImage.fromData(jpg)
 
         def _done(img: Optional[QtGui.QImage]):
+            if gen != self._render_gen or self._priv_raw is None:
+                return
             if img is not None and not img.isNull():
                 self.zoomRequested.emit(QtGui.QPixmap.fromImage(img))
 
@@ -398,30 +455,28 @@ class CameraView(QtWidgets.QWidget):
             paths = get_data_paths()
             db = AuditDB(paths["db_path"])
             try:
-                rel = db.delete_camera_photo(photo_id)
+                # R14 FIX: verify disk file removal BEFORE deleting DB row
+                return db.delete_camera_photo_safe(photo_id, paths["camera_dir"])
             finally:
                 db.close()
-            if not rel:
-                return False
-            cam_root = paths["camera_dir"].resolve()
-            target = (cam_root / rel).resolve()
-            try:
-                target.relative_to(cam_root)
-                if target.is_file():
-                    target.unlink(missing_ok=True)
-                if target.parent.is_dir() and target.parent != cam_root and not any(target.parent.iterdir()):
-                    target.parent.rmdir()
-            except Exception:
-                pass
-            return True
 
-        def _done(ok: bool):
+        def _done(res: Tuple[bool, str]):
+            ok, msg = res
             if ok:
                 self._photos = [p for p in self._photos if int(p["id"]) != photo_id]
                 self._render_grid()
                 self.dataChanged.emit()
+            else:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "删除未完成",
+                    f"未能删除照片文件，原记录已保留以便稍后重试。\n详情：{msg}",
+                )
 
-        run_in_worker(_work, _done, parent=self)
+        def _err(err_txt: str):
+            QtWidgets.QMessageBox.warning(self, "删除失败", err_txt.splitlines()[0])
+
+        run_in_worker(_work, _done, _err, parent=self)
 
     def _on_test_capture(self) -> None:
         self.btn_test_now.setEnabled(False)
@@ -445,11 +500,11 @@ class CameraView(QtWidgets.QWidget):
             if res.get("ok"):
                 self.dataChanged.emit()
             else:
-                QtWidgets.QMessageBox.warning(self, "抓拍测试", str(res.get("message") or res.get("error") or "抓拍测试失败"))
+                QtWidgets.QMessageBox.warning(self, "抓拍测试失败", str(res.get("message") or res.get("error") or "抓拍失败"))
 
         def _err(err_txt: str):
             self.btn_test_now.setEnabled(True)
             self.btn_test_now.setText("立即抓拍测试")
-            QtWidgets.QMessageBox.warning(self, "抓拍测试异常", err_txt.splitlines()[0])
+            QtWidgets.QMessageBox.warning(self, "抓拍测试失败", err_txt.splitlines()[0])
 
         run_in_worker(_work, _done, _err, parent=self)

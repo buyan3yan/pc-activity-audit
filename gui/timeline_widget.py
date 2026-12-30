@@ -1,7 +1,7 @@
-"""Custom QPainter frame-density timeline scrubber with anomaly markers and hover tooltip."""
+"""Custom QPainter frame-density timeline scrubber with static layer caching & anomaly markers."""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
@@ -11,6 +11,7 @@ from gui.theme import get_theme_colors
 
 class TimelineScrubberWidget(QtWidgets.QWidget):
     indexSelected = QtCore.Signal(int)
+    scrubFinished = QtCore.Signal(int)
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
         super().__init__(parent)
@@ -25,15 +26,21 @@ class TimelineScrubberWidget(QtWidgets.QWidget):
         self._dragging: bool = False
         self._hover_x: Optional[float] = None
         self._colors: Dict[str, str] = get_theme_colors("light")
+        self._data_gen: int = 0
+        self._static_cache: Optional[QtGui.QPixmap] = None
+        self._static_cache_key: Optional[Tuple[int, int, float, int, str]] = None
 
     def set_theme_colors(self, colors: Dict[str, str]) -> None:
         self._colors = colors
+        self._invalidate_static_cache()
         self.update()
 
     def set_data(self, frames: List[Dict[str, Any]], events: List[Dict[str, Any]], current_idx: int = 0) -> None:
         self._frames = frames or []
         self._events = events or []
         self._idx = max(0, min(len(self._frames) - 1, current_idx)) if self._frames else 0
+        self._data_gen += 1
+        self._invalidate_static_cache()
         self.update()
 
     def set_index(self, idx: int) -> None:
@@ -42,6 +49,14 @@ class TimelineScrubberWidget(QtWidgets.QWidget):
         else:
             self._idx = max(0, min(len(self._frames) - 1, int(idx)))
         self.update()
+
+    def _invalidate_static_cache(self) -> None:
+        self._static_cache = None
+        self._static_cache_key = None
+
+    def resizeEvent(self, event: QtGui.QResizeEvent) -> None:
+        self._invalidate_static_cache()
+        super().resizeEvent(event)
 
     def _nearest_frame_idx(self, ts: float) -> int:
         n = len(self._frames)
@@ -99,8 +114,10 @@ class TimelineScrubberWidget(QtWidgets.QWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:
-        if event.button() == QtCore.Qt.MouseButton.LeftButton:
+        if event.button() == QtCore.Qt.MouseButton.LeftButton and self._dragging:
             self._dragging = False
+            if self._frames:
+                self.scrubFinished.emit(self._idx)
         super().mouseReleaseEvent(event)
 
     def leaveEvent(self, event: QtCore.QEvent) -> None:
@@ -119,37 +136,44 @@ class TimelineScrubberWidget(QtWidgets.QWidget):
                 return QtGui.QColor(r, g, b, a)
         return QtGui.QColor(val)
 
-    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
-        painter = QtGui.QPainter(self)
-        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+    def _ensure_static_layer(self, w: int, h: int, dpr: float) -> QtGui.QPixmap:
+        theme_sig = f"{self._colors.get('tl_bg')}|{self._colors.get('tl_bar')}|{self._colors.get('blue')}"
+        key = (w, h, round(dpr, 2), self._data_gen, theme_sig)
+        if self._static_cache is not None and self._static_cache_key == key:
+            return self._static_cache
 
-        w = float(self.width())
-        h = float(self.height())
-        if w <= 2 or h <= 2:
-            return
+        pm = QtGui.QPixmap(max(1, int(round(w * dpr))), max(1, int(round(h * dpr))))
+        pm.setDevicePixelRatio(dpr)
+        pm.fill(QtCore.Qt.GlobalColor.transparent)
 
+        p = QtGui.QPainter(pm)
+        p.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+
+        fw, fh = float(w), float(h)
         bg_col = self._parse_color(self._colors["tl_bg"])
         bar_col = self._parse_color(self._colors["tl_bar"])
         empty_col = self._parse_color(self._colors["tl_empty"])
-        blue_col = self._parse_color(self._colors["blue"])
         red_col = self._parse_color(self._colors["red"])
         orange_col = self._parse_color(self._colors["orange"])
         muted_col = self._parse_color(self._colors["text_3"])
 
-        painter.setPen(QtCore.Qt.PenStyle.NoPen)
-        painter.setBrush(bg_col)
-        painter.drawRoundedRect(QtCore.QRectF(0, 0, w, h), 10.0, 10.0)
+        p.setPen(QtCore.Qt.PenStyle.NoPen)
+        p.setBrush(bg_col)
+        p.drawRoundedRect(QtCore.QRectF(0, 0, fw, fh), 10.0, 10.0)
 
         n = len(self._frames)
         if n == 0:
-            painter.setPen(muted_col)
-            font = painter.font()
+            p.setPen(muted_col)
+            font = p.font()
             font.setPointSize(9)
-            painter.setFont(font)
-            painter.drawText(QtCore.QRectF(14, 0, w - 28, h), QtCore.Qt.AlignmentFlag.AlignVCenter, "当日暂无时间轴记录")
-            return
+            p.setFont(font)
+            p.drawText(QtCore.QRectF(14, 0, fw - 28, fh), QtCore.Qt.AlignmentFlag.AlignVCenter, "当日暂无时间轴记录")
+            p.end()
+            self._static_cache = pm
+            self._static_cache_key = key
+            return pm
 
-        buckets = min(110, max(24, int(w // 7)))
+        buckets = min(110, max(24, int(fw // 7)))
         counts = [0] * buckets
         t_min = float(self._frames[0]["ts"])
         t_max = max(t_min + 1.0, float(self._frames[-1]["ts"]))
@@ -161,14 +185,14 @@ class TimelineScrubberWidget(QtWidgets.QWidget):
             counts[b] += 1
 
         max_c = max(1, max(counts))
-        bw = w / float(buckets)
+        bw = fw / float(buckets)
         for b in range(buckets):
-            bh = max(6.0, (counts[b] / float(max_c)) * (h - 24.0)) if counts[b] > 0 else 3.0
+            bh = max(6.0, (counts[b] / float(max_c)) * (fh - 24.0)) if counts[b] > 0 else 3.0
             rx = b * bw + 1.5
-            ry = h - 13.0 - bh
+            ry = fh - 13.0 - bh
             rw = max(2.5, bw - 3.0)
-            painter.setBrush(bar_col if counts[b] > 0 else empty_col)
-            painter.drawRoundedRect(QtCore.QRectF(rx, ry, rw, bh), 2.0, 2.0)
+            p.setBrush(bar_col if counts[b] > 0 else empty_col)
+            p.drawRoundedRect(QtCore.QRectF(rx, ry, rw, bh), 2.0, 2.0)
 
         # Security/anomaly dots on bottom track
         for ev in self._events:
@@ -180,28 +204,55 @@ class TimelineScrubberWidget(QtWidgets.QWidget):
                 frac = self._nearest_frame_idx(ev_ts) / float(max(1, n - 1))
             else:
                 frac = max(0.0, min(1.0, (ev_ts - t_min) / (t_max - t_min)))
-            x = frac * w
+            x = frac * fw
             rad = 3.0 if sev == "alert" else 2.2
-            painter.setBrush(red_col if sev == "alert" else orange_col)
-            painter.drawEllipse(QtCore.QPointF(x, h - 6.0), rad, rad)
+            p.setBrush(red_col if sev == "alert" else orange_col)
+            p.drawEllipse(QtCore.QPointF(x, fh - 6.0), rad, rad)
 
         # Time boundary labels
         mono_font = QtGui.QFont("Cascadia Mono", 8)
         mono_font.setStyleHint(QtGui.QFont.StyleHint.Monospace)
-        painter.setFont(mono_font)
-        painter.setPen(muted_col)
-        painter.drawText(QtCore.QRectF(8, 2, 100, 14), QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop, format_time(t_min))
-        painter.drawText(QtCore.QRectF(w - 108, 2, 100, 14), QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignTop, format_time(t_max))
+        p.setFont(mono_font)
+        p.setPen(muted_col)
+        p.drawText(QtCore.QRectF(8, 2, 100, 14), QtCore.Qt.AlignmentFlag.AlignLeft | QtCore.Qt.AlignmentFlag.AlignTop, format_time(t_min))
+        p.drawText(QtCore.QRectF(fw - 108, 2, 100, 14), QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignTop, format_time(t_max))
+        p.end()
 
-        # Playhead + thumb
+        self._static_cache = pm
+        self._static_cache_key = key
+        return pm
+
+    def paintEvent(self, event: QtGui.QPaintEvent) -> None:
+        w = self.width()
+        h = self.height()
+        if w <= 2 or h <= 2:
+            return
+
+        dpr = float(self.devicePixelRatioF() or 1.0)
+        static_pm = self._ensure_static_layer(w, h, dpr)
+
+        painter = QtGui.QPainter(self)
+        painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+        painter.drawPixmap(0, 0, static_pm)
+
+        n = len(self._frames)
+        if n == 0:
+            return
+
+        fw, fh = float(w), float(h)
+        t_min = float(self._frames[0]["ts"])
+        t_max = max(t_min + 1.0, float(self._frames[-1]["ts"]))
+        use_index_space = (t_max - t_min) < 60.0
+
+        blue_col = self._parse_color(self._colors["blue"])
         if use_index_space:
             cur_frac = self._idx / float(max(1, n - 1))
         else:
             cur_frac = max(0.0, min(1.0, (float(self._frames[self._idx]["ts"]) - t_min) / (t_max - t_min)))
-        px = max(5.0, min(w - 5.0, cur_frac * w))
+        px = max(5.0, min(fw - 5.0, cur_frac * fw))
         painter.setPen(QtCore.Qt.PenStyle.NoPen)
         painter.setBrush(blue_col)
-        painter.drawRect(QtCore.QRectF(px - 1.0, 2.0, 2.0, h - 4.0))
+        painter.drawRect(QtCore.QRectF(px - 1.0, 2.0, 2.0, fh - 4.0))
 
         painter.setPen(QtGui.QPen(QtGui.QColor("#FFFFFF"), 1.5))
         painter.setBrush(blue_col)
@@ -210,4 +261,4 @@ class TimelineScrubberWidget(QtWidgets.QWidget):
         if self._hover_x is not None:
             painter.setPen(QtCore.Qt.PenStyle.NoPen)
             painter.setBrush(QtGui.QColor(134, 134, 139, 90))
-            painter.drawRect(QtCore.QRectF(self._hover_x, 0.0, 1.0, h))
+            painter.drawRect(QtCore.QRectF(self._hover_x, 0.0, 1.0, fh))

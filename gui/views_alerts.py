@@ -1,11 +1,11 @@
-"""View 2: 7-Day Security Alerts & Night Activity Inspector."""
+"""View 2: 7-Day Security Alerts & Night Activity Inspector (QListView delegate + R13/R15 fixed)."""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional
 
 from PySide6 import QtCore, QtWidgets
 
-from gui import format_datetime
+from gui.event_model import EventFeedDelegate, EventFeedModel, ROLE_JUMP_PAYLOAD
 from gui.theme import get_theme_colors
 
 
@@ -37,20 +37,20 @@ class AlertsView(QtWidgets.QWidget):
         h1.setObjectName("TitleH1")
         cl.addWidget(h1)
 
-        # 4 KPI Cards
+        # 5 Factual KPI Cards (R13: separates SEC_LOGON_FAIL from real unlocks & wakes!)
         kpi_row = QtWidgets.QHBoxLayout()
-        kpi_row.setSpacing(14)
+        kpi_row.setSpacing(12)
         self.lbl_unlock = self._make_kpi(kpi_row, "解锁与唤醒", None)
-        self.lbl_usb = self._make_kpi(kpi_row, "外接存储与移动设备", "red")
-        self.lbl_file = self._make_kpi(kpi_row, "文件复制与变更", "orange")
-        self.lbl_night = self._make_kpi(kpi_row, "夜间活动 (00:00–07:00)", "purple")
+        self.lbl_fail = self._make_kpi(kpi_row, "登录验证失败", "red")
+        self.lbl_usb = self._make_kpi(kpi_row, "外接存储与设备接入", "red")
+        self.lbl_file = self._make_kpi(kpi_row, "文件变更与剪贴板", "orange")
+        self.lbl_night = self._make_kpi(kpi_row, "夜间屏幕记录 (00–07时)", "purple")
         cl.addLayout(kpi_row)
 
-        # Split 2 Columns
         split = QtWidgets.QHBoxLayout()
         split.setSpacing(16)
 
-        # Left: Alerts Feed
+        # Left: Alerts Feed (QListView + Model + Delegate — zero per-row QWidgets)
         left_card = QtWidgets.QFrame()
         left_card.setObjectName("AppleCard")
         ll = QtWidgets.QVBoxLayout(left_card)
@@ -59,19 +59,32 @@ class AlertsView(QtWidgets.QWidget):
         lh = QtWidgets.QHBoxLayout()
         lt = QtWidgets.QLabel("关键安全事件")
         lt.setObjectName("CardTitle")
-        ls = QtWidgets.QLabel("点击定位至对应时刻")
-        ls.setObjectName("MutedLabel")
+        self.lbl_alerts_sub = QtWidgets.QLabel("点击定位至对应时刻")
+        self.lbl_alerts_sub.setObjectName("MutedLabel")
         lh.addWidget(lt)
         lh.addStretch(1)
-        lh.addWidget(ls)
+        lh.addWidget(self.lbl_alerts_sub)
         ll.addLayout(lh)
 
-        self.alerts_list = QtWidgets.QListWidget()
+        self.alerts_model = EventFeedModel(show_date=True, parent=self)
+        self.alerts_delegate = EventFeedDelegate(show_date=True, parent=self)
+        self.alerts_list = QtWidgets.QListView()
+        self.alerts_list.setModel(self.alerts_model)
+        self.alerts_list.setItemDelegate(self.alerts_delegate)
+        self.alerts_list.setUniformItemSizes(True)
         self.alerts_list.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self.alerts_list.setMinimumHeight(420)
+        self.alerts_list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.alerts_list.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.alerts_list.itemClicked.connect(self._on_item_clicked)
+        self.alerts_list.setMouseTracking(True)
+        self.alerts_list.clicked.connect(self._on_index_clicked)
         ll.addWidget(self.alerts_list, 1)
+
+        self.lbl_alerts_empty = QtWidgets.QLabel("近 7 天暂无安全异常记录")
+        self.lbl_alerts_empty.setObjectName("MutedLabel")
+        self.lbl_alerts_empty.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.lbl_alerts_empty.hide()
+        ll.addWidget(self.lbl_alerts_empty)
 
         # Right: Night Frames Feed
         right_card = QtWidgets.QFrame()
@@ -82,19 +95,32 @@ class AlertsView(QtWidgets.QWidget):
         rh = QtWidgets.QHBoxLayout()
         rt = QtWidgets.QLabel("夜间时段记录")
         rt.setObjectName("CardTitle")
-        rs = QtWidgets.QLabel("00:00 – 06:59")
-        rs.setObjectName("MutedLabel")
+        self.lbl_night_sub = QtWidgets.QLabel("00:00 – 06:59")
+        self.lbl_night_sub.setObjectName("MutedLabel")
         rh.addWidget(rt)
         rh.addStretch(1)
-        rh.addWidget(rs)
+        rh.addWidget(self.lbl_night_sub)
         rl.addLayout(rh)
 
-        self.night_list = QtWidgets.QListWidget()
+        self.night_model = EventFeedModel(show_date=True, parent=self)
+        self.night_delegate = EventFeedDelegate(show_date=True, parent=self)
+        self.night_list = QtWidgets.QListView()
+        self.night_list.setModel(self.night_model)
+        self.night_list.setItemDelegate(self.night_delegate)
+        self.night_list.setUniformItemSizes(True)
         self.night_list.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self.night_list.setMinimumHeight(420)
+        self.night_list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.night_list.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.night_list.itemClicked.connect(self._on_item_clicked)
+        self.night_list.setMouseTracking(True)
+        self.night_list.clicked.connect(self._on_index_clicked)
         rl.addWidget(self.night_list, 1)
+
+        self.lbl_night_empty = QtWidgets.QLabel("近 7 天夜间（00:00 – 06:59）无屏幕活动")
+        self.lbl_night_empty.setObjectName("MutedLabel")
+        self.lbl_night_empty.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.lbl_night_empty.hide()
+        rl.addWidget(self.lbl_night_empty)
 
         split.addWidget(left_card, 12)
         split.addWidget(right_card, 10)
@@ -107,7 +133,7 @@ class AlertsView(QtWidgets.QWidget):
         card = QtWidgets.QFrame()
         card.setObjectName("AppleCard")
         vl = QtWidgets.QVBoxLayout(card)
-        vl.setContentsMargins(18, 14, 18, 14)
+        vl.setContentsMargins(16, 14, 16, 14)
         vl.setSpacing(6)
         lbl_t = QtWidgets.QLabel(title)
         lbl_t.setObjectName("MutedLabel")
@@ -121,127 +147,86 @@ class AlertsView(QtWidgets.QWidget):
 
     def set_theme_colors(self, colors: Dict[str, str]) -> None:
         self._colors = colors
-        for lbl in (self.lbl_unlock, self.lbl_usb, self.lbl_file, self.lbl_night):
+        for lbl in (self.lbl_unlock, self.lbl_fail, self.lbl_usb, self.lbl_file, self.lbl_night):
             ck = lbl.property("color_key")
             if ck and ck in colors:
                 lbl.setStyleSheet(f"color: {colors[ck]};")
             else:
                 lbl.setStyleSheet("")
-        self._render_lists()
+        self.alerts_delegate.set_theme_colors(colors)
+        self.night_delegate.set_theme_colors(colors)
+        self.alerts_list.viewport().update()
+        self.night_list.viewport().update()
 
-    def set_data(self, alerts: List[Dict[str, Any]], night_frames: List[Dict[str, Any]]) -> None:
+    def clear_data(self) -> None:
+        self._alerts = []
+        self._nights = []
+        self.alerts_model.clear()
+        self.night_model.clear()
+        for lbl in (self.lbl_unlock, self.lbl_fail, self.lbl_usb, self.lbl_file, self.lbl_night):
+            lbl.setText("0")
+
+    def set_data(
+        self,
+        alerts: List[Dict[str, Any]],
+        night_frames: List[Dict[str, Any]],
+        totals: Optional[Dict[str, int]] = None,
+    ) -> None:
         self._alerts = alerts or []
         self._nights = night_frames or []
 
-        unlock_cnt = sum(
-            1
-            for a in self._alerts
-            if a.get("event_type") in ("SCREEN_UNLOCK", "SLEEP_RESUME", "SEC_UNLOCK", "UAC_OR_SHORT_UNLOCK", "SEC_LOGON_FAIL")
-        )
-        usb_cnt = sum(1 for a in self._alerts if a.get("category") == "usb")
-        file_cnt = sum(1 for a in self._alerts if a.get("event_type") in ("FILE_COPIED", "FILE_DELETED", "FILE_MOVED"))
+        if totals is not None:
+            # R15: full SQL counts independent of list LIMIT
+            unlock_cnt = int(totals.get("unlock", 0))
+            fail_cnt = int(totals.get("logon_fail", 0))
+            usb_cnt = int(totals.get("usb", 0))
+            file_cnt = int(totals.get("file", 0))
+            night_cnt = int(totals.get("night", len(self._nights)))
+        else:
+            # R13: strict separation — SEC_LOGON_FAIL & short secure-desktop flashes are NOT counted as unlocks
+            unlock_cnt = sum(
+                1 for a in self._alerts if a.get("event_type") in ("SCREEN_UNLOCK", "SLEEP_RESUME", "SEC_UNLOCK")
+            )
+            fail_cnt = sum(1 for a in self._alerts if a.get("event_type") == "SEC_LOGON_FAIL")
+            usb_cnt = sum(1 for a in self._alerts if a.get("event_type") in ("USB_MOUNT", "USB_DEVICE_PLUG"))
+            file_cnt = sum(1 for a in self._alerts if a.get("event_type") in ("FILE_COPIED", "FILE_DELETED", "FILE_MOVED"))
+            night_cnt = len(self._nights)
 
         self.lbl_unlock.setText(str(unlock_cnt))
+        self.lbl_fail.setText(str(fail_cnt))
         self.lbl_usb.setText(str(usb_cnt))
         self.lbl_file.setText(str(file_cnt))
-        self.lbl_night.setText(str(len(self._nights)))
-        self._render_lists()
+        self.lbl_night.setText(str(night_cnt))
 
-    def _render_lists(self) -> None:
-        self.alerts_list.clear()
+        self.alerts_model.set_rows(self._alerts)
         if not self._alerts:
-            it = QtWidgets.QListWidgetItem("近 7 天暂无安全异常记录")
-            it.setFlags(QtCore.Qt.ItemFlag.NoItemFlags)
-            it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            self.alerts_list.addItem(it)
+            self.alerts_list.hide()
+            self.lbl_alerts_empty.show()
         else:
-            for e in self._alerts:
-                self._add_feed_row(
-                    self.alerts_list,
-                    str(e.get("day") or ""),
-                    float(e.get("ts", 0.0)),
-                    str(e.get("event_type") or ""),
-                    str(e.get("summary") or ""),
-                    str(e.get("detail") or ""),
-                    str(e.get("severity") or "warn"),
-                )
+            self.lbl_alerts_empty.hide()
+            self.alerts_list.show()
 
-        self.night_list.clear()
-        if not self._nights:
-            it = QtWidgets.QListWidgetItem("近 7 天夜间（00:00 – 06:59）无屏幕活动")
-            it.setFlags(QtCore.Qt.ItemFlag.NoItemFlags)
-            it.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            self.night_list.addItem(it)
+        night_rows = [
+            {
+                "day": str(f.get("day") or ""),
+                "ts": float(f.get("ts", 0.0)),
+                "event_type": str(f.get("exe_name") or "桌面"),
+                "summary": str(f.get("window_title") or "(无标题)"),
+                "detail": "",
+                "severity": "warn",
+            }
+            for f in self._nights
+        ]
+        self.night_model.set_rows(night_rows)
+        if not night_rows:
+            self.night_list.hide()
+            self.lbl_night_empty.show()
         else:
-            for f in self._nights:
-                self._add_feed_row(
-                    self.night_list,
-                    str(f.get("day") or ""),
-                    float(f.get("ts", 0.0)),
-                    str(f.get("exe_name") or "桌面"),
-                    str(f.get("window_title") or "(无标题)"),
-                    "",
-                    "warn",
-                )
+            self.lbl_night_empty.hide()
+            self.night_list.show()
 
-    def _add_feed_row(
-        self,
-        lst: QtWidgets.QListWidget,
-        day: str,
-        ts: float,
-        tag: str,
-        summary: str,
-        detail: str,
-        severity: str,
-    ) -> None:
-        item = QtWidgets.QListWidgetItem()
-        item.setData(QtCore.Qt.ItemDataRole.UserRole, (day, ts))
-
-        w = QtWidgets.QWidget()
-        hl = QtWidgets.QHBoxLayout(w)
-        hl.setContentsMargins(6, 7, 6, 7)
-        hl.setSpacing(8)
-
-        dot_col = self._colors["red"] if severity == "alert" else self._colors["orange"]
-        dot = QtWidgets.QLabel()
-        dot.setFixedSize(7, 7)
-        dot.setStyleSheet(f"background-color: {dot_col}; border-radius: 3.5px;")
-        dw = QtWidgets.QVBoxLayout()
-        dw.setContentsMargins(0, 5, 0, 0)
-        dw.addWidget(dot)
-        dw.addStretch(1)
-        hl.addLayout(dw)
-
-        vl = QtWidgets.QVBoxLayout()
-        vl.setContentsMargins(0, 0, 0, 0)
-        vl.setSpacing(2)
-        top = QtWidgets.QHBoxLayout()
-        ts_lbl = QtWidgets.QLabel(format_datetime(ts))
-        ts_lbl.setStyleSheet(f"color: {self._colors['text_3']}; font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px;")
-        tag_lbl = QtWidgets.QLabel(tag)
-        tag_lbl.setStyleSheet(f"color: {self._colors['text_3']}; font-size: 11px;")
-        top.addWidget(ts_lbl)
-        top.addStretch(1)
-        top.addWidget(tag_lbl)
-        vl.addLayout(top)
-
-        sum_lbl = QtWidgets.QLabel(summary)
-        sum_lbl.setWordWrap(True)
-        sum_lbl.setStyleSheet(f"color: {self._colors['text']}; font-size: 12.5px; font-weight: 500;")
-        vl.addWidget(sum_lbl)
-        if detail:
-            det_lbl = QtWidgets.QLabel(detail[:140] + ("..." if len(detail) > 140 else ""))
-            det_lbl.setWordWrap(True)
-            det_lbl.setStyleSheet(f"color: {self._colors['text_3']}; font-size: 11px;")
-            vl.addWidget(det_lbl)
-
-        hl.addLayout(vl, 1)
-        item.setSizeHint(w.sizeHint())
-        lst.addItem(item)
-        lst.setItemWidget(item, w)
-
-    def _on_item_clicked(self, item: QtWidgets.QListWidgetItem) -> None:
-        payload = item.data(QtCore.Qt.ItemDataRole.UserRole)
+    def _on_index_clicked(self, index: QtCore.QModelIndex) -> None:
+        payload = index.data(ROLE_JUMP_PAYLOAD)
         if payload and isinstance(payload, tuple):
             day, ts = payload
             self.jumpToTimestamp.emit(str(day), float(ts))

@@ -1,13 +1,10 @@
 """Main native PySide6 desktop window orchestrating AuthGate, Sidebar, Topbar, 4 Views & Dialogs."""
 from __future__ import annotations
 
-import ctypes
 import datetime
 import json
 import os
 from pathlib import Path
-import subprocess
-import sys
 import time
 from typing import Any, Dict, List, Optional
 
@@ -15,6 +12,8 @@ import psutil
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from auth import SESSION_TTL_SEC, TwoTierVaultAuth
+import config
+from db import _sanitize_camera_settings, _sanitize_retention_settings
 from gui import (
     close_all_gui_db_connections,
     close_tracked_readonly_db,
@@ -30,6 +29,7 @@ from gui import (
     stop_collector_process,
 )
 from gui.auth_gate import AuthGateWidget
+from gui.chart_widget import compute_hourly_minutes
 from gui.dialogs import SettingsDialog, SpotlightSearchDialog, ZoomDialog
 from gui.theme import (
     apply_win32_titlebar_theme,
@@ -45,6 +45,8 @@ from gui.views_camera import CameraView
 from gui.views_replay import ReplayView
 from gui.views_stats import StatsView
 from retention import compute_dir_size_bytes
+
+_INITIAL_EVENT_PAGE_SIZE = 80
 
 
 def _probe_daemon_health() -> Dict[str, Any]:
@@ -77,6 +79,37 @@ def _probe_daemon_health() -> Dict[str, Any]:
     return {"running": running, "pid": pid, "rss_mb": rss_mb, "cpu_pct": cpu_pct}
 
 
+def _compute_clipped_app_stats(day: str, spans: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Aggregate active per-app time clipped accurately to [day_start, day_end)."""
+    if not day or not spans:
+        return []
+    try:
+        base_dt = datetime.datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        return []
+    day_start = base_dt.timestamp()
+    day_end = (base_dt + datetime.timedelta(days=1)).timestamp()
+    totals: Dict[str, float] = {}
+    switches: Dict[str, int] = {}
+    for sp in spans:
+        if sp.get("is_idle") or sp.get("is_locked"):
+            continue
+        exe = str(sp.get("exe_name") or "").strip()
+        if not exe:
+            continue
+        s = max(float(sp.get("start_ts", 0.0)), day_start)
+        e = min(float(sp.get("end_ts", s)), day_end)
+        if e <= s:
+            continue
+        totals[exe] = totals.get(exe, 0.0) + (e - s)
+        switches[exe] = switches.get(exe, 0) + 1
+    ranked = sorted(totals.items(), key=lambda kv: kv[1], reverse=True)[:20]
+    return [
+        {"exe_name": exe, "total_sec": round(sec, 1), "switches": switches.get(exe, 0)}
+        for exe, sec in ranked
+    ]
+
+
 class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
         super().__init__(parent)
@@ -94,7 +127,20 @@ class MainWindow(QtWidgets.QMainWindow):
         self._alerts_seen_ts: float = load_seen_ts_from_db(paths["db_path"], "alerts_seen_ts")
         self._camera_seen_ts: float = load_seen_ts_from_db(paths["db_path"], "camera_seen_ts")
         self._last_activity_mono: float = time.monotonic()
-        self._loading_gen: int = 0
+
+        # Split generation counters so status poll NEVER swallows day/alerts/camera/session ops
+        self._session_gen: int = 0
+        self._status_gen: int = 0
+        self._day_gen: int = 0
+        self._alerts_gen: int = 0
+        self._camera_gen: int = 0
+        self._rec_op_gen: int = 0
+        self._rec_busy: bool = False
+        self._pending_day_reload: bool = False
+        self._open_dialogs: List[QtWidgets.QDialog] = []
+
+        self._retention_days: int = int(config.DEFAULT_RETENTION_SETTINGS["retention_days"])
+        self._max_total_gb: float = float(config.DEFAULT_RETENTION_SETTINGS["max_total_gb"])
         self._user_stopped_recording: bool = not is_recording_enabled(paths["db_path"])
         self._force_quit: bool = False
         self._tray: Optional[QtWidgets.QSystemTrayIcon] = None
@@ -111,7 +157,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._idle_timer.timeout.connect(self._check_idle_timeout)
         self._idle_timer.start()
 
-        # Daemon status & background refresh poll (every 12s while unlocked)
+        # Daemon status poll (every 12s while visible & unlocked)
         self._health_timer = QtCore.QTimer(self)
         self._health_timer.setInterval(12_000)
         self._health_timer.timeout.connect(self._poll_status_only)
@@ -132,11 +178,18 @@ class MainWindow(QtWidgets.QMainWindow):
         super().showEvent(event)
         apply_win32_titlebar_theme(self, self._theme == "dark")
 
+    def changeEvent(self, event: QtCore.QEvent) -> None:
+        super().changeEvent(event)
+        if event.type() == QtCore.QEvent.Type.WindowStateChange:
+            if not self.isMinimized() and self.isVisible():
+                self._poll_status_only()
+
     def closeEvent(self, event: QtGui.QCloseEvent) -> None:
         if self._tray is not None and not self._force_quit:
             event.ignore()
             self.hide()
             return
+        self._close_all_dialogs()
         self._clear_private_key()
         close_all_gui_db_connections()
         if self._tray is not None:
@@ -152,6 +205,32 @@ class MainWindow(QtWidgets.QMainWindow):
         ):
             self._last_activity_mono = time.monotonic()
         return super().eventFilter(obj, event)
+
+    def _register_dialog(self, dlg: QtWidgets.QDialog) -> None:
+        self._open_dialogs.append(dlg)
+
+        def _cleanup(_res: int = 0, ref: QtWidgets.QDialog = dlg) -> None:
+            try:
+                self._open_dialogs.remove(ref)
+            except ValueError:
+                pass
+            ref.deleteLater()
+
+        dlg.finished.connect(_cleanup)
+
+    def _close_all_dialogs(self) -> None:
+        """Close and release all open modal/child dialogs immediately on lock (R11)."""
+        dialogs = list(self._open_dialogs)
+        self._open_dialogs.clear()
+        for dlg in dialogs:
+            try:
+                if hasattr(dlg, "clear_and_close"):
+                    dlg.clear_and_close()
+                else:
+                    dlg.reject()
+                dlg.deleteLater()
+            except RuntimeError:
+                pass
 
     def _build_ui(self) -> None:
         self.root_stack = QtWidgets.QStackedWidget()
@@ -241,7 +320,6 @@ class MainWindow(QtWidgets.QMainWindow):
             btn.setProperty("active", "true" if key == "replay" else "false")
             btn.clicked.connect(lambda _=False, k=key: self.switch_view(k))
 
-            # Optional unread badge inside button row
             hl = QtWidgets.QHBoxLayout(btn)
             hl.setContentsMargins(0, 0, 10, 0)
             hl.addStretch(1)
@@ -269,12 +347,12 @@ class MainWindow(QtWidgets.QMainWindow):
         stl.setContentsMargins(12, 11, 12, 11)
         stl.setSpacing(6)
         st_top = QtWidgets.QHBoxLayout()
-        st_t = QtWidgets.QLabel("7 天加密存储")
-        st_t.setStyleSheet("font-size: 12px; font-weight: 600;")
-        self.lbl_storage = QtWidgets.QLabel("-- / 20 GB")
+        self.lbl_storage_title = QtWidgets.QLabel(f"{self._retention_days} 天加密存储")
+        self.lbl_storage_title.setStyleSheet("font-size: 12px; font-weight: 600;")
+        self.lbl_storage = QtWidgets.QLabel(f"-- / {self._max_total_gb:g} GiB")
         self.lbl_storage.setObjectName("MonoLabel")
         self.lbl_storage.setStyleSheet("font-size: 11.5px;")
-        st_top.addWidget(st_t)
+        st_top.addWidget(self.lbl_storage_title)
         st_top.addStretch(1)
         st_top.addWidget(self.lbl_storage)
         stl.addLayout(st_top)
@@ -341,7 +419,7 @@ class MainWindow(QtWidgets.QMainWindow):
         dpl.addWidget(self.btn_next_day)
         tbl.addWidget(date_pill)
 
-        self.btn_search = QtWidgets.QPushButton("  搜索近 7 天窗口、文件或安全事件      Ctrl K")
+        self.btn_search = QtWidgets.QPushButton(f"  搜索近 {self._retention_days} 天窗口、文件或安全事件      Ctrl K")
         self.btn_search.setObjectName("SpotlightButton")
         self.btn_search.setMinimumHeight(34)
         self.btn_search.setMaximumWidth(460)
@@ -355,6 +433,25 @@ class MainWindow(QtWidgets.QMainWindow):
         tbl.addWidget(self.btn_refresh)
         tbl.addWidget(self.btn_lock)
         mcl.addWidget(topbar)
+
+        # Over-Cap / Low-Disk Guard Banner (hidden unless quota_paused is active)
+        self.quota_banner = QtWidgets.QFrame()
+        self.quota_banner.setStyleSheet(
+            "background-color: rgba(255, 149, 0, 28); border-bottom: 1px solid rgba(255, 149, 0, 90);"
+        )
+        qbl = QtWidgets.QHBoxLayout(self.quota_banner)
+        qbl.setContentsMargins(20, 7, 20, 7)
+        qbl.setSpacing(10)
+        self.lbl_quota_banner = QtWidgets.QLabel("")
+        self.lbl_quota_banner.setStyleSheet("color: #C96A00; font-size: 12.5px; font-weight: 600;")
+        self.lbl_quota_banner.setWordWrap(True)
+        btn_quota_cfg = QtWidgets.QPushButton("调整轮替规则")
+        btn_quota_cfg.setObjectName("PillButton")
+        btn_quota_cfg.clicked.connect(self.open_settings)
+        qbl.addWidget(self.lbl_quota_banner, 1)
+        qbl.addWidget(btn_quota_cfg)
+        self.quota_banner.hide()
+        mcl.addWidget(self.quota_banner)
 
         # Stage Views
         stage_wrap = QtWidgets.QWidget()
@@ -412,7 +509,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _editing_text(self) -> bool:
         fw = QtWidgets.QApplication.focusWidget()
-        return isinstance(fw, (QtWidgets.QLineEdit, QtWidgets.QTextEdit, QtWidgets.QPlainTextEdit, QtWidgets.QAbstractSpinBox, QtWidgets.QComboBox))
+        return isinstance(
+            fw,
+            (
+                QtWidgets.QLineEdit,
+                QtWidgets.QTextEdit,
+                QtWidgets.QPlainTextEdit,
+                QtWidgets.QAbstractSpinBox,
+                QtWidgets.QComboBox,
+            ),
+        )
 
     def _shortcut_left(self) -> None:
         if self.root_stack.currentIndex() == 1 and self._active_view == "replay" and not self._editing_text():
@@ -457,6 +563,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.showNormal()
         self.raise_()
         self.activateWindow()
+        self._poll_status_only()
 
     def quit_completely(self) -> None:
         self._force_quit = True
@@ -485,45 +592,96 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._tray_act_toggle.setText("停止后台记录" if running else "开启后台记录")
 
     def toggle_recording(self) -> None:
-        target_on = self._user_stopped_recording or not is_collector_running()
+        """Non-blocking binary recording toggle (R01: never calls is_collector_running on GUI thread)."""
+        if self._rec_busy:
+            return
+        self._rec_busy = True
+        self._rec_op_gen += 1
+        op_gen = self._rec_op_gen
         self.btn_rec_toggle.setEnabled(False)
+        self.btn_rec_toggle.setText("正在确认状态...")
+        if self._tray_act_toggle is not None:
+            self._tray_act_toggle.setEnabled(False)
 
         def _work():
+            currently_running = is_collector_running()
+            target_on = not currently_running
             if target_on:
-                start_collector_process()
-                return True
-            stop_collector_process()
-            return False
+                ok = bool(start_collector_process())
+                actual = True if ok else is_collector_running()
+            else:
+                ok = bool(stop_collector_process())
+                actual = False if ok else is_collector_running()
+            return (target_on, ok, actual)
 
-        def _done(new_state: bool):
+        def _done(res):
+            if op_gen != self._rec_op_gen:
+                return
+            self._rec_busy = False
             self.btn_rec_toggle.setEnabled(True)
-            self._user_stopped_recording = not new_state
-            self._sync_recording_indicators(new_state)
+            if self._tray_act_toggle is not None:
+                self._tray_act_toggle.setEnabled(True)
+            target_on, ok, actual = res
+            self._user_stopped_recording = not actual
+            self._sync_recording_indicators(bool(actual))
             self.dot_live.setStyleSheet(
-                f"background-color: {'#28CD41' if new_state else '#FF3B30'}; border-radius: 3.5px;"
+                f"background-color: {'#28CD41' if actual else '#FF3B30'}; border-radius: 3.5px;"
             )
-            self.lbl_daemon.setText("正在启动..." if new_state else "已停止记录")
+            if ok and actual == target_on:
+                self.lbl_daemon.setText("记录中" if actual else "已停止记录")
+            elif not target_on and actual:
+                self.lbl_daemon.setText("停止失败：仍在运行")
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "停止失败",
+                    "未能确认后台采集进程退出，采集进程当前仍在运行，请稍后重试。",
+                )
+            else:
+                self.lbl_daemon.setText("启动未能确认")
             if self._priv_raw is not None:
                 self._load_status(load_day_after=False)
 
-        def _err(_msg: str):
+        def _err(err_txt: str):
+            if op_gen != self._rec_op_gen:
+                return
+            self._rec_busy = False
             self.btn_rec_toggle.setEnabled(True)
+            if self._tray_act_toggle is not None:
+                self._tray_act_toggle.setEnabled(True)
+            self._sync_recording_indicators(not self._user_stopped_recording)
+            self.lbl_daemon.setText("状态切换失败")
+            QtWidgets.QMessageBox.warning(self, "操作失败", err_txt.splitlines()[0])
 
         run_in_worker(_work, _done, _err, parent=self)
 
     def _on_recording_toggled_from_dialog(self, enabled: bool) -> None:
         self._user_stopped_recording = not enabled
         self._sync_recording_indicators(enabled)
+        self.dot_live.setStyleSheet(
+            f"background-color: {'#28CD41' if enabled else '#FF3B30'}; border-radius: 3.5px;"
+        )
+        self.lbl_daemon.setText("记录中" if enabled else "已停止记录")
+        if self._priv_raw is not None:
+            self._load_status(load_day_after=False)
 
     def ensure_collector_started(self) -> None:
-        """Auto-start PCActivityAuditCollector if enabled and not already running (skipped in offscreen/pytest)."""
+        """Asynchronously start PCActivityAuditCollector if enabled (skipped in offscreen/pytest)."""
         if is_test_or_offscreen() or os.environ.get("PC_AUDIT_NO_AUTOSTART", "") == "1":
             return
-        if self._user_stopped_recording or not is_recording_enabled():
+        if self._user_stopped_recording:
             self._sync_recording_indicators(False)
             return
-        start_collector_process()
-        self._sync_recording_indicators(True)
+
+        def _work():
+            if not is_recording_enabled():
+                return False
+            return bool(start_collector_process())
+
+        def _done(running: bool):
+            self._user_stopped_recording = not running
+            self._sync_recording_indicators(bool(running))
+
+        run_in_worker(_work, _done, parent=self)
 
     def toggle_theme(self) -> None:
         next_theme = "dark" if self._theme == "light" else "light"
@@ -535,7 +693,6 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setStyleSheet(build_stylesheet(self._theme))
         apply_win32_titlebar_theme(self, self._theme == "dark")
 
-        # Update dynamic widget colors & icons
         for key, btn in self._nav_btns.items():
             svg_body = btn.property("svg_body") or ""
             is_act = (key == self._active_view)
@@ -583,6 +740,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 pass
 
     def _on_unlocked(self, priv_raw: bytes) -> None:
+        self._session_gen += 1
         self._priv_raw = bytes(priv_raw)
         self._last_activity_mono = time.monotonic()
         self.replay_view.set_priv_key(self._priv_raw)
@@ -596,7 +754,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.camera_view.set_priv_key(None)
 
     def lock(self) -> None:
+        """Immediately tear down decrypted views, open dialogs, private key, and async callbacks (R11)."""
+        self._session_gen += 1
+        self._status_gen += 1
+        self._day_gen += 1
+        self._alerts_gen += 1
+        self._camera_gen += 1
+        self._rec_op_gen += 1
+        self._rec_busy = False
+        self._pending_day_reload = False
+
+        self._close_all_dialogs()
         self._clear_private_key()
+        self.replay_view.clear_data()
+        self.alerts_view.clear_data()
+        self.camera_view.clear_data()
+        self.stats_view.clear_data()
+        self.quota_banner.hide()
+
         self.auth_gate.refresh_state()
         self.root_stack.setCurrentWidget(self.auth_gate)
 
@@ -626,40 +801,51 @@ class MainWindow(QtWidgets.QMainWindow):
             self._load_camera_view()
 
     def _mark_seen(self, kind: str, latest_ts: float = 0.0) -> None:
+        """Update seen timestamp immediately in UI and persist asynchronously without blocking GUI thread."""
         val = max(
             self._alerts_seen_ts if kind == "alerts" else self._camera_seen_ts,
             float(latest_ts),
             time.time(),
         )
         db_path = get_data_paths()["db_path"]
+        key = "alerts_seen_ts" if kind == "alerts" else "camera_seen_ts"
         if kind == "alerts":
             self._alerts_seen_ts = val
             if "alerts" in self._nav_badges:
                 self._nav_badges["alerts"].hide()
-            save_seen_ts_to_db(db_path, "alerts_seen_ts", val)
         else:
             self._camera_seen_ts = val
             if "camera" in self._nav_badges:
                 self._nav_badges["camera"].hide()
-            save_seen_ts_to_db(db_path, "camera_seen_ts", val)
+
+        run_in_worker(lambda: save_seen_ts_to_db(db_path, key, val))
 
     def _poll_status_only(self) -> None:
-        if self.root_stack.currentIndex() != 1 or self._priv_raw is None:
+        """Pause background polling when hidden in tray or minimized; never swallow day reloads."""
+        if (
+            self.root_stack.currentIndex() != 1
+            or self._priv_raw is None
+            or not self.isVisible()
+            or self.isMinimized()
+        ):
             return
-        self._load_status(load_day_after=False)
+        self._load_status(load_day_after=False, force_size_scan=False)
 
     def reload_all(self) -> None:
         if self._priv_raw is None:
             return
-        self._load_status(load_day_after=True)
+        self._load_status(load_day_after=True, force_size_scan=True)
         if self._active_view == "alerts":
             self._load_alerts_view()
         elif self._active_view == "camera":
             self._load_camera_view()
 
-    def _load_status(self, load_day_after: bool = True) -> None:
-        self._loading_gen += 1
-        gen = self._loading_gen
+    def _load_status(self, load_day_after: bool = True, force_size_scan: bool = False) -> None:
+        if load_day_after:
+            self._pending_day_reload = True
+        self._status_gen += 1
+        sgen = self._status_gen
+        session_gen = self._session_gen
         a_since = self._alerts_seen_ts
         c_since = self._camera_seen_ts
 
@@ -667,14 +853,16 @@ class MainWindow(QtWidgets.QMainWindow):
             paths = get_data_paths()
             auth = TwoTierVaultAuth(paths["data_dir"])
             daemon = _probe_daemon_health()
-            total_bytes = compute_dir_size_bytes(paths["data_dir"])
             now_ts = time.time()
             today = datetime.date.today().strftime("%Y-%m-%d")
 
             days: List[str] = [today]
             frame_cnt = enc_cnt = cam_cnt = cam_unread = event_cnt = alert_24h = alerts_unread = 0
-            today_active = 0.0
             sec_readable = False
+            cached_total_bytes: Optional[int] = None
+            ret_cfg = _sanitize_retention_settings(None)
+            quota_paused = False
+            quota_msg = ""
 
             if paths["db_path"].is_file():
                 conn = open_tracked_readonly_db(paths["db_path"])
@@ -713,18 +901,34 @@ class MainWindow(QtWidgets.QMainWindow):
                             (max(cutoff_24h, a_since),),
                         ).fetchone()["c"]
                     )
-                    today_active = float(
-                        conn.execute(
-                            "SELECT COALESCE(SUM(end_ts - start_ts), 0) AS s FROM window_spans "
-                            "WHERE day = ? AND is_idle = 0 AND is_locked = 0",
-                            (today,),
-                        ).fetchone()["s"]
-                        or 0.0
-                    )
-                    sec_row = conn.execute("SELECT value FROM meta WHERE key = 'security_log_readable'").fetchone()
-                    sec_readable = (sec_row["value"] == "1") if sec_row else False
+                    meta_rows = conn.execute(
+                        "SELECT key, value FROM meta WHERE key IN "
+                        "('security_log_readable', 'total_bytes', 'retention_settings', 'quota_paused', 'quota_status_msg')"
+                    ).fetchall()
+                    meta_kv = {str(r["key"]): str(r["value"]) for r in meta_rows}
+                    sec_readable = meta_kv.get("security_log_readable") == "1"
+                    if "total_bytes" in meta_kv:
+                        try:
+                            cached_total_bytes = max(0, int(meta_kv["total_bytes"]))
+                        except ValueError:
+                            cached_total_bytes = None
+                    if meta_kv.get("retention_settings"):
+                        try:
+                            obj = json.loads(meta_kv["retention_settings"])
+                            if isinstance(obj, dict):
+                                ret_cfg = _sanitize_retention_settings(obj)
+                        except Exception:
+                            pass
+                    quota_paused = meta_kv.get("quota_paused", "0") == "1"
+                    quota_msg = meta_kv.get("quota_status_msg", "")
                 finally:
                     close_tracked_readonly_db(conn)
+
+            # Avoid full data-dir scan on every 12s poll; reuse cached meta.total_bytes unless forced or missing
+            if force_size_scan or cached_total_bytes is None:
+                total_bytes = compute_dir_size_bytes(paths["data_dir"])
+            else:
+                total_bytes = cached_total_bytes
 
             return {
                 "daemon": daemon,
@@ -733,7 +937,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 "encrypted_frames": enc_cnt,
                 "total_bytes": total_bytes,
                 "total_gb": round(total_bytes / (1024 ** 3), 3),
-                "max_gb": paths["max_total_gb"],
+                "max_gb": float(ret_cfg["max_total_gb"]),
+                "retention_days": int(ret_cfg["retention_days"]),
+                "quota_paused": quota_paused,
+                "quota_status_msg": quota_msg,
                 "days": days,
                 "frame_count": frame_cnt,
                 "camera_count": cam_cnt,
@@ -741,24 +948,39 @@ class MainWindow(QtWidgets.QMainWindow):
                 "event_count": event_cnt,
                 "alerts_24h": alert_24h,
                 "alerts_unread": alerts_unread,
-                "today_active_sec": int(today_active),
                 "security_log_readable": sec_readable,
             }
 
         def _done(st: Dict[str, Any]):
+            if session_gen != self._session_gen or sgen != self._status_gen:
+                return
             self._status_snapshot = st
+            self._retention_days = int(st.get("retention_days", 7))
+            self._max_total_gb = float(st.get("max_gb", 20.0))
+
             daemon = st["daemon"]
             self.dot_live.setStyleSheet(
                 f"background-color: {'#28CD41' if daemon['running'] else '#FF3B30'}; border-radius: 3.5px;"
             )
             self.lbl_daemon.setText(f"记录中 · {daemon['rss_mb']} MB" if daemon["running"] else "已停止记录")
-            self._sync_recording_indicators(bool(daemon["running"]))
+            if not self._rec_busy:
+                self._sync_recording_indicators(bool(daemon["running"]))
 
-            max_gb = max(1.0, float(st["max_gb"]))
+            max_gb = max(1.0, self._max_total_gb)
             total_gb = float(st["total_gb"])
             pct = min(100.0, (total_gb / max_gb) * 100.0)
-            self.lbl_storage.setText(f"{total_gb:.2f} / {max_gb:.0f} GB")
+            self.lbl_storage_title.setText(f"{self._retention_days} 天加密存储")
+            self.lbl_storage.setText(f"{total_gb:.2f} / {max_gb:g} GiB")
             self.storage_bar.setValue(int(round(pct * 10)))
+            self.btn_search.setText(f"  搜索近 {self._retention_days} 天窗口、文件或安全事件      Ctrl K")
+
+            if st.get("quota_paused"):
+                self.lbl_quota_banner.setText(
+                    f"存储空间保护已触发：{st.get('quota_status_msg') or '已达容量上限或磁盘剩余空间不足，已暂停新增画面写入（文本事件仍继续记录）'}"
+                )
+                self.quota_banner.show()
+            else:
+                self.quota_banner.hide()
 
             if st["vault_encrypted"]:
                 enc_txt = (
@@ -786,8 +1008,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 else:
                     c_badge.hide()
 
-            self.stats_view.set_today_active_sec(st["today_active_sec"])
-
             self._days = st["days"]
             prev = self._day
             self.cmb_day.blockSignals(True)
@@ -799,8 +1019,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self._day = chosen
             self.cmb_day.blockSignals(False)
 
-            if load_day_after and self._day and gen == self._loading_gen:
-                self._load_day(self._day)
+            if self._pending_day_reload:
+                self._pending_day_reload = False
+                if self._day:
+                    self._load_day(self._day)
 
         run_in_worker(_work, _done, parent=self)
 
@@ -822,6 +1044,9 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _load_day(self, day: str, target_ts: Optional[float] = None) -> None:
         self._day = day
+        self._day_gen += 1
+        dgen = self._day_gen
+        session_gen = self._session_gen
         self.cmb_day.blockSignals(True)
         self.cmb_day.setCurrentText(day)
         self.cmb_day.blockSignals(False)
@@ -829,7 +1054,25 @@ class MainWindow(QtWidgets.QMainWindow):
         def _work():
             paths = get_data_paths()
             if not paths["db_path"].is_file():
-                return {"frames": [], "events": [], "app_stats": [], "spans": []}
+                return {
+                    "frames": [],
+                    "events": [],
+                    "timeline_markers": [],
+                    "total_events": 0,
+                    "max_event_id": None,
+                    "app_stats": [],
+                    "table_spans": [],
+                    "hourly_minutes": [0.0] * 24,
+                    "active_sec": 0,
+                }
+            try:
+                base_dt = datetime.datetime.strptime(day, "%Y-%m-%d")
+                day_start = base_dt.timestamp()
+                day_end = (base_dt + datetime.timedelta(days=1)).timestamp()
+            except ValueError:
+                day_start = 0.0
+                day_end = 0.0
+
             conn = open_tracked_readonly_db(paths["db_path"])
             try:
                 frames = [
@@ -840,54 +1083,101 @@ class MainWindow(QtWidgets.QMainWindow):
                         (day,),
                     ).fetchall()
                 ]
+                meta_ev = conn.execute(
+                    "SELECT COUNT(*) AS c, MAX(id) AS mx FROM events WHERE day = ?",
+                    (day,),
+                ).fetchone()
+                total_events = int(meta_ev["c"]) if meta_ev else 0
+                max_event_id = int(meta_ev["mx"]) if (meta_ev and meta_ev["mx"] is not None) else None
+
+                # First keyset page only (80 rows) for instant render even on 20k+ event days
                 events = [
                     dict(r)
                     for r in conn.execute(
-                        "SELECT id, ts, category, event_type, severity, summary, detail "
-                        "FROM events WHERE day = ? ORDER BY ts DESC LIMIT 2000",
-                        (day,),
+                        "SELECT id, ts, day, category, event_type, severity, summary, detail "
+                        "FROM events WHERE day = ? ORDER BY ts DESC, id DESC LIMIT ?",
+                        (day, _INITIAL_EVENT_PAGE_SIZE),
                     ).fetchall()
                 ]
-                app_stats = [
+                timeline_markers = [
                     dict(r)
                     for r in conn.execute(
-                        """
-                        SELECT exe_name,
-                               ROUND(SUM(end_ts - start_ts), 1) AS total_sec,
-                               COUNT(*) AS switches
-                        FROM window_spans
-                        WHERE day = ? AND is_locked = 0 AND is_idle = 0 AND exe_name != ''
-                        GROUP BY exe_name
-                        ORDER BY total_sec DESC
-                        LIMIT 20
-                        """,
+                        "SELECT ts, severity FROM events "
+                        "WHERE day = ? AND severity IN ('warn', 'alert') ORDER BY ts ASC",
                         (day,),
                     ).fetchall()
                 ]
-                spans = [
-                    dict(r)
-                    for r in conn.execute(
-                        "SELECT start_ts, end_ts, exe_name, window_title, is_idle, is_locked "
-                        "FROM window_spans WHERE day = ? ORDER BY start_ts DESC LIMIT 500",
-                        (day,),
-                    ).fetchall()
-                ]
+                # Full-day spans intersecting [day_start, day_end) for accurate R06a/R06b/R07 stats (no 500 cap)
+                if day_end > day_start:
+                    all_spans = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT start_ts, end_ts, exe_name, window_title, is_idle, is_locked "
+                            "FROM window_spans WHERE end_ts > ? AND start_ts < ? ORDER BY start_ts DESC",
+                            (day_start, day_end),
+                        ).fetchall()
+                    ]
+                else:
+                    all_spans = [
+                        dict(r)
+                        for r in conn.execute(
+                            "SELECT start_ts, end_ts, exe_name, window_title, is_idle, is_locked "
+                            "FROM window_spans WHERE day = ? ORDER BY start_ts DESC",
+                            (day,),
+                        ).fetchall()
+                    ]
             finally:
                 close_tracked_readonly_db(conn)
-            return {"frames": frames, "events": events, "app_stats": app_stats, "spans": spans}
+
+            hourly_minutes, active_sec = compute_hourly_minutes(day, all_spans)
+            app_stats = _compute_clipped_app_stats(day, all_spans)
+            return {
+                "frames": frames,
+                "events": events,
+                "timeline_markers": timeline_markers,
+                "total_events": total_events,
+                "max_event_id": max_event_id,
+                "app_stats": app_stats,
+                "table_spans": all_spans[:200],
+                "hourly_minutes": hourly_minutes,
+                "active_sec": int(round(active_sec)),
+            }
 
         def _done(data: Dict[str, Any]):
-            self.replay_view.set_day_data(data["frames"], data["events"], target_ts=target_ts)
-            self.stats_view.set_day_data(day, data["app_stats"], data["spans"])
+            # R08 + R11: reject stale day loads after rapid day switching or vault lock
+            if dgen != self._day_gen or session_gen != self._session_gen:
+                return
+            self.replay_view.set_day_data(
+                data["frames"],
+                data["events"],
+                target_ts=target_ts,
+                day=day,
+                timeline_markers=data["timeline_markers"],
+                total_events=data["total_events"],
+                db_backed=True,
+                max_event_id=data["max_event_id"],
+            )
+            self.stats_view.set_day_data(
+                day,
+                data["app_stats"],
+                data["table_spans"],
+                hourly_minutes=data["hourly_minutes"],
+                active_sec=data["active_sec"],
+            )
 
         run_in_worker(_work, _done, parent=self)
 
     def _load_alerts_view(self) -> None:
+        self._alerts_gen += 1
+        agen = self._alerts_gen
+        session_gen = self._session_gen
+        window_days = max(1, int(self._retention_days))
+
         def _work():
             paths = get_data_paths()
             if not paths["db_path"].is_file():
-                return {"alerts": [], "night_frames": []}
-            cutoff = time.time() - 7 * 86400
+                return {"alerts": [], "night_frames": [], "totals": {}}
+            cutoff = time.time() - window_days * 86400
             conn = open_tracked_readonly_db(paths["db_path"])
             try:
                 alerts = [
@@ -925,25 +1215,67 @@ class MainWindow(QtWidgets.QMainWindow):
                         (cutoff,),
                     ).fetchall()
                 ]
+                # R13 + R15: Full SQL COUNT(*) independent of list LIMIT 500 / 200
+                totals = {
+                    "unlock": int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM events WHERE ts >= ? "
+                            "AND event_type IN ('SCREEN_UNLOCK', 'SLEEP_RESUME', 'SEC_UNLOCK')",
+                            (cutoff,),
+                        ).fetchone()["c"]
+                    ),
+                    "logon_fail": int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM events WHERE ts >= ? AND event_type = 'SEC_LOGON_FAIL'",
+                            (cutoff,),
+                        ).fetchone()["c"]
+                    ),
+                    "usb": int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM events WHERE ts >= ? "
+                            "AND event_type IN ('USB_MOUNT', 'USB_DEVICE_PLUG')",
+                            (cutoff,),
+                        ).fetchone()["c"]
+                    ),
+                    "file": int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM events WHERE ts >= ? "
+                            "AND event_type IN ('FILE_COPIED', 'FILE_DELETED', 'FILE_MOVED')",
+                            (cutoff,),
+                        ).fetchone()["c"]
+                    ),
+                    "night": int(
+                        conn.execute(
+                            "SELECT COUNT(*) AS c FROM frames WHERE ts >= ? AND CAST(hour AS INTEGER) BETWEEN 0 AND 6",
+                            (cutoff,),
+                        ).fetchone()["c"]
+                    ),
+                }
             finally:
                 close_tracked_readonly_db(conn)
-            return {"alerts": alerts, "night_frames": nights}
+            return {"alerts": alerts, "night_frames": nights, "totals": totals}
 
         def _done(data: Dict[str, Any]):
+            if agen != self._alerts_gen or session_gen != self._session_gen:
+                return
             alerts = data["alerts"]
-            self.alerts_view.set_data(alerts, data["night_frames"])
+            self.alerts_view.set_data(alerts, data["night_frames"], totals=data["totals"])
             max_ts = max((float(a.get("ts") or 0.0) for a in alerts), default=0.0)
             self._mark_seen("alerts", max_ts)
 
         run_in_worker(_work, _done, parent=self)
 
     def _load_camera_view(self) -> None:
+        self._camera_gen += 1
+        cgen = self._camera_gen
+        session_gen = self._session_gen
+        window_days = max(1, int(self._retention_days))
+
         def _work():
             paths = get_data_paths()
             if not paths["db_path"].is_file():
                 return {"photos": [], "settings": {}}
-            from db import _sanitize_camera_settings
-            cutoff = time.time() - 7 * 86400
+            cutoff = time.time() - window_days * 86400
             conn = open_tracked_readonly_db(paths["db_path"])
             try:
                 photos = [
@@ -976,6 +1308,8 @@ class MainWindow(QtWidgets.QMainWindow):
             return {"photos": photos, "settings": cfg}
 
         def _done(data: Dict[str, Any]):
+            if cgen != self._camera_gen or session_gen != self._session_gen:
+                return
             photos = data["photos"]
             self.camera_view.update_settings_summary(data["settings"])
             self.camera_view.set_photos(photos)
@@ -994,7 +1328,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def open_search(self) -> None:
         if self.root_stack.currentIndex() != 1:
             return
-        dlg = SpotlightSearchDialog(self)
+        dlg = SpotlightSearchDialog(self, retention_days=self._retention_days)
+        self._register_dialog(dlg)
         dlg.jumpToTimestamp.connect(self.jump_to)
         dlg.exec()
 
@@ -1006,9 +1341,11 @@ class MainWindow(QtWidgets.QMainWindow):
             prepare_db_close_cb=self._prepare_for_purge,
             parent=self,
         )
+        self._register_dialog(dlg)
         dlg.privKeyUpdated.connect(self._on_priv_key_updated)
         dlg.deepLocked.connect(self.lock)
         dlg.dataChanged.connect(self.reload_all)
+        dlg.statusChanged.connect(lambda: self._load_status(load_day_after=False, force_size_scan=False))
         dlg.purgedAll.connect(self._on_purged_all)
         dlg.recordingToggled.connect(self._on_recording_toggled_from_dialog)
         dlg.exec()
@@ -1029,5 +1366,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.reload_all()
 
     def _open_zoom(self, pixmap: QtGui.QPixmap) -> None:
+        if self.root_stack.currentIndex() != 1 or self._priv_raw is None:
+            return
         dlg = ZoomDialog(pixmap, parent=self)
+        self._register_dialog(dlg)
         dlg.exec()

@@ -1,16 +1,21 @@
-"""View 1: Timeline Replay (aspect-preserving .jenc RAM viewport, scrubber, playback & event inspector)."""
+"""View 1: Timeline Replay (model-based event list, keyset pagination, coalesced scrub, R09 fixed)."""
 from __future__ import annotations
 
 from collections import OrderedDict
-from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
-from gui import format_time, get_data_paths, run_in_worker
+from gui import close_tracked_readonly_db, format_time, get_data_paths, open_tracked_readonly_db, run_in_worker
+from gui.event_model import EventFeedDelegate, EventFeedModel, ROLE_ROW_DICT
 from gui.theme import get_theme_colors
 from gui.timeline_widget import TimelineScrubberWidget
 from vault_crypto import decrypt_frame_bytes
+
+_EVENT_PAGE_SIZE = 80
+_FRAME_CACHE_MAX_BYTES = 96 * 1024 * 1024  # 96 MiB RAM budget (prevents unbounded QPixmap bloat)
+_FRAME_CACHE_MAX_ITEMS = 24
+_NEAREST_WARN_DELTA_SEC = 15.0
 
 
 class _ViewportWidget(QtWidgets.QFrame):
@@ -24,12 +29,14 @@ class _ViewportWidget(QtWidgets.QFrame):
         self.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
 
         self._pixmap: Optional[QtGui.QPixmap] = None
+        self._pixmap_key: str = ""
+        self._scaled_cache: Optional[QtGui.QPixmap] = None
+        self._scaled_cache_sig: Optional[Tuple[str, int, int]] = None
         self._empty_text = "当日暂无截屏记录（锁屏或静置期间自动休眠）"
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(12, 12, 12, 12)
 
-        # Floating top overlay bar
         top_bar = QtWidgets.QHBoxLayout()
         top_bar.setContentsMargins(0, 0, 0, 0)
         self.pill_left = QtWidgets.QFrame()
@@ -43,7 +50,9 @@ class _ViewportWidget(QtWidgets.QFrame):
         self.dot_lbl.setFixedSize(8, 8)
         self.dot_lbl.setStyleSheet("background-color: #0A84FF; border-radius: 4px; border: none;")
         self.lbl_time = QtWidgets.QLabel("--:--:--")
-        self.lbl_time.setStyleSheet("color: #F5F5F7; font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 12px; border: none; background: transparent;")
+        self.lbl_time.setStyleSheet(
+            "color: #F5F5F7; font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 12px; border: none; background: transparent;"
+        )
         self.lbl_sep = QtWidgets.QLabel("·")
         self.lbl_sep.setStyleSheet("color: rgba(245,245,247,120); border: none; background: transparent;")
         self.lbl_exe = QtWidgets.QLabel("--")
@@ -77,8 +86,11 @@ class _ViewportWidget(QtWidgets.QFrame):
         self.pill_left.show()
         self.pill_right.show()
 
-    def set_pixmap(self, pm: Optional[QtGui.QPixmap], empty_msg: str = "") -> None:
+    def set_pixmap(self, pm: Optional[QtGui.QPixmap], empty_msg: str = "", cache_key: str = "") -> None:
         self._pixmap = pm
+        self._pixmap_key = cache_key or str(id(pm))
+        self._scaled_cache = None
+        self._scaled_cache_sig = None
         if empty_msg:
             self._empty_text = empty_msg
         if pm is None or pm.isNull():
@@ -99,12 +111,16 @@ class _ViewportWidget(QtWidgets.QFrame):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform, True)
         rect = self.rect().adjusted(4, 4, -4, -4)
-        if self._pixmap is not None and not self._pixmap.isNull():
-            scaled = self._pixmap.scaled(
-                rect.size(),
-                QtCore.Qt.AspectRatioMode.KeepAspectRatio,
-                QtCore.Qt.TransformationMode.SmoothTransformation,
-            )
+        if self._pixmap is not None and not self._pixmap.isNull() and rect.width() > 4 and rect.height() > 4:
+            sig = (self._pixmap_key, rect.width(), rect.height())
+            if self._scaled_cache is None or self._scaled_cache_sig != sig:
+                self._scaled_cache = self._pixmap.scaled(
+                    rect.size(),
+                    QtCore.Qt.AspectRatioMode.KeepAspectRatio,
+                    QtCore.Qt.TransformationMode.SmoothTransformation,
+                )
+                self._scaled_cache_sig = sig
+            scaled = self._scaled_cache
             x = rect.x() + (rect.width() - scaled.width()) // 2
             y = rect.y() + (rect.height() - scaled.height()) // 2
             painter.drawPixmap(x, y, scaled)
@@ -113,68 +129,38 @@ class _ViewportWidget(QtWidgets.QFrame):
             painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter | QtCore.Qt.TextFlag.TextWordWrap, self._empty_text)
 
 
-class _EventItemWidget(QtWidgets.QWidget):
-    def __init__(self, ev: Dict[str, Any], colors: Dict[str, str], parent: Optional[QtWidgets.QWidget] = None):
-        super().__init__(parent)
-        hl = QtWidgets.QHBoxLayout(self)
-        hl.setContentsMargins(8, 7, 8, 7)
-        hl.setSpacing(8)
-
-        sev = str(ev.get("severity") or "info")
-        dot_col = colors["red"] if sev == "alert" else (colors["orange"] if sev == "warn" else colors["text_3"])
-        dot = QtWidgets.QLabel()
-        dot.setFixedSize(7, 7)
-        dot.setStyleSheet(f"background-color: {dot_col}; border-radius: 3.5px;")
-        dot_wrap = QtWidgets.QVBoxLayout()
-        dot_wrap.setContentsMargins(0, 5, 0, 0)
-        dot_wrap.addWidget(dot)
-        dot_wrap.addStretch(1)
-        hl.addLayout(dot_wrap)
-
-        vl = QtWidgets.QVBoxLayout()
-        vl.setContentsMargins(0, 0, 0, 0)
-        vl.setSpacing(2)
-
-        top = QtWidgets.QHBoxLayout()
-        ts_lbl = QtWidgets.QLabel(format_time(float(ev.get("ts", 0.0))))
-        ts_lbl.setStyleSheet(f"color: {colors['text_3']}; font-family: 'Cascadia Mono', 'Consolas', monospace; font-size: 11px;")
-        type_lbl = QtWidgets.QLabel(str(ev.get("event_type") or ""))
-        type_lbl.setStyleSheet(f"color: {colors['text_3']}; font-size: 11px;")
-        top.addWidget(ts_lbl)
-        top.addStretch(1)
-        top.addWidget(type_lbl)
-        vl.addLayout(top)
-
-        sum_lbl = QtWidgets.QLabel(str(ev.get("summary") or ""))
-        sum_lbl.setWordWrap(True)
-        sum_lbl.setStyleSheet(f"color: {colors['text']}; font-size: 12.5px; font-weight: 500;")
-        vl.addWidget(sum_lbl)
-
-        det = str(ev.get("detail") or "").strip()
-        if det:
-            det_lbl = QtWidgets.QLabel(det[:140] + ("..." if len(det) > 140 else ""))
-            det_lbl.setWordWrap(True)
-            det_lbl.setStyleSheet(f"color: {colors['text_3']}; font-size: 11px;")
-            vl.addWidget(det_lbl)
-
-        hl.addLayout(vl, 1)
-
-
 class ReplayView(QtWidgets.QWidget):
     zoomRequested = QtCore.Signal(QtGui.QPixmap)
 
     def __init__(self, parent: Optional[QtWidgets.QWidget] = None):
         super().__init__(parent)
+        self._day: str = ""
         self._frames: List[Dict[str, Any]] = []
         self._events: List[Dict[str, Any]] = []
+        self._timeline_markers: List[Dict[str, Any]] = []
         self._alert_frame_idxs: List[int] = []
         self._idx: int = 0
         self._cat: str = "all"
         self._speed_ms: int = 450
         self._priv_raw: Optional[bytes] = None
         self._colors: Dict[str, str] = get_theme_colors("light")
+
+        # R09 + coalesced scrubbing state (1 active decode + at most 1 pending latest decode)
         self._render_gen: int = 0
-        self._pixmap_cache: OrderedDict[str, QtGui.QPixmap] = OrderedDict()
+        self._decode_in_flight: bool = False
+        self._pending_decode: Optional[Tuple[int, str, Optional[float]]] = None
+        self._pixmap_cache: OrderedDict[str, Tuple[QtGui.QPixmap, int]] = OrderedDict()
+        self._pixmap_cache_bytes: int = 0
+
+        # DB keyset pagination state
+        self._db_backed: bool = False
+        self._feed_gen: int = 0
+        self._feed_total: int = 0
+        self._feed_has_more: bool = False
+        self._feed_loading_more: bool = False
+        self._feed_cursor: Optional[Tuple[float, int]] = None
+        self._feed_max_id: Optional[int] = None
+        self._last_jump_event_ts: Optional[float] = None
 
         self._play_timer = QtCore.QTimer(self)
         self._play_timer.timeout.connect(self._on_play_tick)
@@ -196,7 +182,6 @@ class ReplayView(QtWidgets.QWidget):
         self.viewport.clicked.connect(self._on_viewport_clicked)
         cl.addWidget(self.viewport, 1)
 
-        # Floating Scrubber Card
         scrub_card = QtWidgets.QFrame()
         scrub_card.setObjectName("ScrubberCard")
         sl = QtWidgets.QVBoxLayout(scrub_card)
@@ -205,6 +190,7 @@ class ReplayView(QtWidgets.QWidget):
 
         self.timeline = TimelineScrubberWidget()
         self.timeline.indexSelected.connect(self._on_scrub_index)
+        self.timeline.scrubFinished.connect(self._on_scrub_finished)
         sl.addWidget(self.timeline)
 
         ctrl_row = QtWidgets.QHBoxLayout()
@@ -240,7 +226,6 @@ class ReplayView(QtWidgets.QWidget):
         ctrl_row.addWidget(self.btn_step_fwd)
         ctrl_row.addWidget(self.btn_next_alert)
 
-        # Speed Segmented Control
         speed_box = QtWidgets.QFrame()
         speed_box.setObjectName("SegBox")
         sbl = QtWidgets.QHBoxLayout(speed_box)
@@ -270,7 +255,7 @@ class ReplayView(QtWidgets.QWidget):
         cl.addWidget(scrub_card)
         root.addWidget(cinema, 1)
 
-        # Right Event Inspector (332px)
+        # Right Event Inspector (332px) using high-performance QListView + Model + Delegate
         inspector = QtWidgets.QFrame()
         inspector.setObjectName("Inspector")
         inspector.setFixedWidth(332)
@@ -309,16 +294,29 @@ class ReplayView(QtWidgets.QWidget):
         ihl.addWidget(cat_box)
         il.addWidget(insp_head)
 
-        self.event_list = QtWidgets.QListWidget()
+        self.event_model = EventFeedModel(show_date=False, parent=self)
+        self.event_delegate = EventFeedDelegate(show_date=False, parent=self)
+        self.event_list = QtWidgets.QListView()
+        self.event_list.setModel(self.event_model)
+        self.event_list.setItemDelegate(self.event_delegate)
+        self.event_list.setUniformItemSizes(True)
         self.event_list.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self.event_list.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.event_list.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
-        self.event_list.itemClicked.connect(self._on_event_clicked)
+        self.event_list.setMouseTracking(True)
+        self.event_list.clicked.connect(self._on_event_index_clicked)
+        self.event_list.verticalScrollBar().valueChanged.connect(self._on_feed_scroll)
         il.addWidget(self.event_list, 1)
+
+        self.lbl_feed_empty = QtWidgets.QLabel("当前筛选条件下暂无记录")
+        self.lbl_feed_empty.setObjectName("MutedLabel")
+        self.lbl_feed_empty.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+        self.lbl_feed_empty.setContentsMargins(16, 24, 16, 24)
+        self.lbl_feed_empty.hide()
+        il.addWidget(self.lbl_feed_empty)
 
         root.addWidget(inspector)
 
-        # Button wiring
         self.btn_play.clicked.connect(self.toggle_play)
         self.btn_step_back.clicked.connect(lambda: (self.stop_play(), self.step_frame(-1)))
         self.btn_step_fwd.clicked.connect(lambda: (self.stop_play(), self.step_frame(1)))
@@ -328,7 +326,8 @@ class ReplayView(QtWidgets.QWidget):
     def set_theme_colors(self, colors: Dict[str, str]) -> None:
         self._colors = colors
         self.timeline.set_theme_colors(colors)
-        self._render_event_feed()
+        self.event_delegate.set_theme_colors(colors)
+        self.event_list.viewport().update()
 
     def set_priv_key(self, priv_raw: Optional[bytes]) -> None:
         self._priv_raw = priv_raw
@@ -338,23 +337,60 @@ class ReplayView(QtWidgets.QWidget):
     def clear_cache(self) -> None:
         self.stop_play()
         self._render_gen += 1
+        self._feed_gen += 1
+        self._pending_decode = None
         self._pixmap_cache.clear()
+        self._pixmap_cache_bytes = 0
         self.viewport.set_pixmap(None)
+
+    def clear_data(self) -> None:
+        """Completely clear displayed frames, metadata, and event feed on session lock (R11)."""
+        self.clear_cache()
+        self._day = ""
+        self._frames = []
+        self._events = []
+        self._timeline_markers = []
+        self._alert_frame_idxs = []
+        self._idx = 0
+        self._db_backed = False
+        self._feed_total = 0
+        self._feed_has_more = False
+        self._feed_cursor = None
+        self._feed_max_id = None
+        self._last_jump_event_ts = None
+        self.event_model.clear()
+        self.timeline.set_data([], [], 0)
+        self.lbl_counter.setText("0 / 0")
+        self.lbl_caption.setText("--")
+        self.lbl_ev_count.setText("0 项")
+        self.viewport.set_pixmap(None, "保管库已锁定")
 
     def set_day_data(
         self,
         frames: List[Dict[str, Any]],
         events: List[Dict[str, Any]],
         target_ts: Optional[float] = None,
+        *,
+        day: str = "",
+        timeline_markers: Optional[List[Dict[str, Any]]] = None,
+        total_events: Optional[int] = None,
+        db_backed: bool = False,
+        max_event_id: Optional[int] = None,
     ) -> None:
         self.stop_play()
+        self._feed_gen += 1
+        self._day = day
         self._frames = frames or []
         self._events = events or []
+        self._timeline_markers = timeline_markers if timeline_markers is not None else self._events
+        self._db_backed = bool(db_backed and day)
+        self._feed_max_id = max_event_id
+        self._last_jump_event_ts = target_ts
 
         self._alert_frame_idxs = []
         if self._frames:
             seen: set[int] = set()
-            for ev in self._events:
+            for ev in self._timeline_markers:
                 if ev.get("severity") in ("warn", "alert"):
                     fi = self.nearest_frame_idx(float(ev["ts"]))
                     if fi not in seen:
@@ -365,16 +401,172 @@ class ReplayView(QtWidgets.QWidget):
         else:
             self._idx = 0
 
-        self.timeline.set_data(self._frames, self._events, self._idx)
-        self._render_event_feed()
-        self._render_current_frame()
+        self.timeline.set_data(self._frames, self._timeline_markers, self._idx)
+
+        if self._db_backed:
+            # First page already fetched for current category (or "all")
+            self._feed_total = int(total_events) if total_events is not None else len(self._events)
+            self._feed_has_more = len(self._events) < self._feed_total
+            if self._events:
+                last = self._events[-1]
+                self._feed_cursor = (float(last["ts"]), int(last["id"]))
+            else:
+                self._feed_cursor = None
+            self._feed_loading_more = False
+            self._apply_model_rows(self._events, self._feed_total)
+            if self._cat != "all":
+                self._reload_db_category_feed()
+        else:
+            self._render_event_feed()
+
+        self._render_current_frame(event_ts=target_ts)
+
+    def _apply_model_rows(self, rows: List[Dict[str, Any]], total: int) -> None:
+        self.lbl_ev_count.setText(f"{total} 项")
+        self.event_model.set_rows(rows)
+        if not rows:
+            self.event_list.hide()
+            self.lbl_feed_empty.show()
+        else:
+            self.lbl_feed_empty.hide()
+            self.event_list.show()
+
+    def _render_event_feed(self) -> None:
+        if self._db_backed:
+            self._reload_db_category_feed()
+            return
+        filtered = [e for e in self._events if self._cat == "all" or e.get("category") == self._cat]
+        self._apply_model_rows(filtered, len(filtered))
+
+    def _reload_db_category_feed(self) -> None:
+        if not self._day:
+            return
+        self._feed_gen += 1
+        gen = self._feed_gen
+        day = self._day
+        cat = self._cat
+        max_id = self._feed_max_id
+        self._feed_loading_more = True
+
+        def _work():
+            db_path = get_data_paths()["db_path"]
+            if not db_path.is_file():
+                return {"rows": [], "total": 0}
+            conn = open_tracked_readonly_db(db_path)
+            try:
+                clauses = ["day = ?"]
+                params: List[Any] = [day]
+                if cat != "all":
+                    clauses.append("category = ?")
+                    params.append(cat)
+                if max_id is not None:
+                    clauses.append("id <= ?")
+                    params.append(max_id)
+                where = " AND ".join(clauses)
+                total = int(conn.execute(f"SELECT COUNT(*) AS c FROM events WHERE {where}", tuple(params)).fetchone()["c"])
+                rows = [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT id, ts, day, category, event_type, severity, summary, detail "
+                        f"FROM events WHERE {where} ORDER BY ts DESC, id DESC LIMIT ?",
+                        tuple(params) + (_EVENT_PAGE_SIZE,),
+                    ).fetchall()
+                ]
+                return {"rows": rows, "total": total}
+            finally:
+                close_tracked_readonly_db(conn)
+
+        def _done(res: Dict[str, Any]):
+            if gen != self._feed_gen:
+                return
+            self._feed_loading_more = False
+            rows = res["rows"]
+            total = int(res["total"])
+            self._events = rows
+            self._feed_total = total
+            self._feed_has_more = len(rows) < total
+            if rows:
+                last = rows[-1]
+                self._feed_cursor = (float(last["ts"]), int(last["id"]))
+            else:
+                self._feed_cursor = None
+            self._apply_model_rows(rows, total)
+
+        def _err(_msg: str):
+            if gen == self._feed_gen:
+                self._feed_loading_more = False
+
+        run_in_worker(_work, _done, _err, parent=self)
+
+    def _on_feed_scroll(self, value: int) -> None:
+        if not self._db_backed or not self._feed_has_more or self._feed_loading_more:
+            return
+        sb = self.event_list.verticalScrollBar()
+        if sb.maximum() > 0 and value >= sb.maximum() - 180:
+            self._load_next_event_page()
+
+    def _load_next_event_page(self) -> None:
+        if not self._day or not self._feed_cursor or self._feed_loading_more:
+            return
+        gen = self._feed_gen
+        day = self._day
+        cat = self._cat
+        cur_ts, cur_id = self._feed_cursor
+        max_id = self._feed_max_id
+        self._feed_loading_more = True
+
+        def _work():
+            db_path = get_data_paths()["db_path"]
+            if not db_path.is_file():
+                return []
+            conn = open_tracked_readonly_db(db_path)
+            try:
+                clauses = ["day = ?", "(ts, id) < (?, ?)"]
+                params: List[Any] = [day, cur_ts, cur_id]
+                if cat != "all":
+                    clauses.append("category = ?")
+                    params.append(cat)
+                if max_id is not None:
+                    clauses.append("id <= ?")
+                    params.append(max_id)
+                where = " AND ".join(clauses)
+                return [
+                    dict(r)
+                    for r in conn.execute(
+                        f"SELECT id, ts, day, category, event_type, severity, summary, detail "
+                        f"FROM events WHERE {where} ORDER BY ts DESC, id DESC LIMIT ?",
+                        tuple(params) + (_EVENT_PAGE_SIZE,),
+                    ).fetchall()
+                ]
+            finally:
+                close_tracked_readonly_db(conn)
+
+        def _done(more_rows: List[Dict[str, Any]]):
+            if gen != self._feed_gen:
+                return
+            self._feed_loading_more = False
+            if not more_rows:
+                self._feed_has_more = False
+                return
+            self._events.extend(more_rows)
+            self.event_model.append_rows(more_rows)
+            last = more_rows[-1]
+            self._feed_cursor = (float(last["ts"]), int(last["id"]))
+            self._feed_has_more = len(self._events) < self._feed_total and len(more_rows) == _EVENT_PAGE_SIZE
+
+        def _err(_msg: str):
+            if gen == self._feed_gen:
+                self._feed_loading_more = False
+
+        run_in_worker(_work, _done, _err, parent=self)
 
     def jump_to_ts(self, ts: float) -> None:
         if not self._frames:
             return
         self.stop_play()
+        self._last_jump_event_ts = float(ts)
         self._idx = self.nearest_frame_idx(ts)
-        self._render_current_frame()
+        self._render_current_frame(event_ts=float(ts))
 
     def nearest_frame_idx(self, ts: float) -> int:
         n = len(self._frames)
@@ -394,11 +586,13 @@ class ReplayView(QtWidgets.QWidget):
     def step_frame(self, delta: int) -> None:
         if not self._frames:
             return
+        self._last_jump_event_ts = None
         self._idx = max(0, min(len(self._frames) - 1, self._idx + delta))
         self._render_current_frame()
 
     def jump_prev_alert(self) -> None:
         self.stop_play()
+        self._last_jump_event_ts = None
         prev = [i for i in self._alert_frame_idxs if i < self._idx]
         if prev:
             self._idx = prev[-1]
@@ -406,6 +600,7 @@ class ReplayView(QtWidgets.QWidget):
 
     def jump_next_alert(self) -> None:
         self.stop_play()
+        self._last_jump_event_ts = None
         nxt = [i for i in self._alert_frame_idxs if i > self._idx]
         if nxt:
             self._idx = nxt[0]
@@ -419,6 +614,7 @@ class ReplayView(QtWidgets.QWidget):
             return
         if self._idx >= len(self._frames) - 1:
             self._idx = 0
+        self._last_jump_event_ts = None
         self.btn_play.setText("⏸ 暂停")
         self._play_timer.start(self._speed_ms)
 
@@ -453,6 +649,11 @@ class ReplayView(QtWidgets.QWidget):
 
     def _on_scrub_index(self, idx: int) -> None:
         self.stop_play()
+        self._last_jump_event_ts = None
+        self._idx = idx
+        self._render_current_frame()
+
+    def _on_scrub_finished(self, idx: int) -> None:
         self._idx = idx
         self._render_current_frame()
 
@@ -461,31 +662,31 @@ class ReplayView(QtWidgets.QWidget):
         if pm is not None and not pm.isNull():
             self.zoomRequested.emit(pm)
 
-    def _on_event_clicked(self, item: QtWidgets.QListWidgetItem) -> None:
-        ts = item.data(QtCore.Qt.ItemDataRole.UserRole)
-        if ts is not None:
-            self.jump_to_ts(float(ts))
+    def _on_event_index_clicked(self, index: QtCore.QModelIndex) -> None:
+        ev = index.data(ROLE_ROW_DICT)
+        if isinstance(ev, dict) and ev.get("ts") is not None:
+            self.jump_to_ts(float(ev["ts"]))
 
-    def _render_event_feed(self) -> None:
-        self.event_list.clear()
-        filtered = [e for e in self._events if self._cat == "all" or e.get("category") == self._cat]
-        self.lbl_ev_count.setText(f"{len(filtered)} 项")
-        if not filtered:
-            item = QtWidgets.QListWidgetItem("当前筛选条件下暂无记录")
-            item.setFlags(QtCore.Qt.ItemFlag.NoItemFlags)
-            item.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-            self.event_list.addItem(item)
-            return
+    def _put_pixmap_cache(self, rel: str, pm: QtGui.QPixmap) -> None:
+        est_bytes = max(1, pm.width() * pm.height() * 4)
+        old = self._pixmap_cache.pop(rel, None)
+        if old is not None:
+            self._pixmap_cache_bytes = max(0, self._pixmap_cache_bytes - old[1])
+        self._pixmap_cache[rel] = (pm, est_bytes)
+        self._pixmap_cache_bytes += est_bytes
+        while len(self._pixmap_cache) > _FRAME_CACHE_MAX_ITEMS or (
+            self._pixmap_cache_bytes > _FRAME_CACHE_MAX_BYTES and len(self._pixmap_cache) > 2
+        ):
+            _, (_, evicted_bytes) = self._pixmap_cache.popitem(last=False)
+            self._pixmap_cache_bytes = max(0, self._pixmap_cache_bytes - evicted_bytes)
 
-        for ev in filtered:
-            item = QtWidgets.QListWidgetItem()
-            item.setData(QtCore.Qt.ItemDataRole.UserRole, float(ev.get("ts", 0.0)))
-            w = _EventItemWidget(ev, self._colors)
-            item.setSizeHint(w.sizeHint())
-            self.event_list.addItem(item)
-            self.event_list.setItemWidget(item, w)
+    def _render_current_frame(self, event_ts: Optional[float] = None) -> None:
+        # R09 FIX: ALWAYS bump _render_gen FIRST (before empty/cached/locked early returns)
+        # so any earlier in-flight async decode can NEVER overwrite a cached or newly selected frame!
+        self._render_gen += 1
+        gen = self._render_gen
+        self._pending_decode = None
 
-    def _render_current_frame(self) -> None:
         self.timeline.set_index(self._idx)
         if not self._frames:
             self.viewport.set_pixmap(None, "当日暂无截屏记录（锁屏或静置期间自动休眠）")
@@ -494,26 +695,38 @@ class ReplayView(QtWidgets.QWidget):
             return
 
         f = self._frames[self._idx]
+        f_ts = float(f["ts"])
         rel = str(f.get("rel_path") or "")
         trig = str(f.get("trigger") or "change")
         title = str(f.get("window_title") or "(无窗口标题)")
         exe = str(f.get("exe_name") or "桌面")
 
+        # 6.1: clearly note timestamp delta when jumping to an event whose nearest frame is far away
+        delta_note = ""
+        if event_ts is not None:
+            diff_sec = abs(f_ts - float(event_ts))
+            if diff_sec > _NEAREST_WARN_DELTA_SEC:
+                if diff_sec >= 60:
+                    delta_note = f" [距所选事件 {int(diff_sec // 60)}分{int(diff_sec % 60)}秒 · 缺同期画面]"
+                else:
+                    delta_note = f" [距所选事件 {int(round(diff_sec))}秒]"
+
         self.viewport.set_frame_meta(
-            format_time(float(f["ts"])),
+            format_time(f_ts),
             exe,
             trig,
             trig in ("unlock", "usb", "file_alert"),
         )
         self.lbl_counter.setText(f"{self._idx + 1} / {len(self._frames)}")
+        full_caption = f"{title}{delta_note}"
         metrics = QtGui.QFontMetrics(self.lbl_caption.font())
-        self.lbl_caption.setText(metrics.elidedText(title, QtCore.Qt.TextElideMode.ElideRight, 340))
-        self.lbl_caption.setToolTip(title)
+        self.lbl_caption.setText(metrics.elidedText(full_caption, QtCore.Qt.TextElideMode.ElideRight, 380))
+        self.lbl_caption.setToolTip(full_caption)
 
-        cached = self._pixmap_cache.get(rel)
-        if cached is not None:
+        cached_entry = self._pixmap_cache.get(rel)
+        if cached_entry is not None:
             self._pixmap_cache.move_to_end(rel)
-            self.viewport.set_pixmap(cached)
+            self.viewport.set_pixmap(cached_entry[0], cache_key=rel)
             return
 
         priv = self._priv_raw
@@ -521,8 +734,18 @@ class ReplayView(QtWidgets.QWidget):
             self.viewport.set_pixmap(None, "保管库已锁定")
             return
 
-        self._render_gen += 1
-        gen = self._render_gen
+        # Coalesced scrubbing: keep at most 1 active decode + 1 latest pending decode
+        if self._decode_in_flight:
+            self._pending_decode = (gen, rel, event_ts)
+            return
+
+        self._dispatch_decode(gen, rel)
+
+    def _dispatch_decode(self, gen: int, rel: str) -> None:
+        priv = self._priv_raw
+        if priv is None or gen != self._render_gen:
+            return
+        self._decode_in_flight = True
         frames_root = get_data_paths()["frames_dir"].resolve()
 
         def _decode_work():
@@ -540,20 +763,28 @@ class ReplayView(QtWidgets.QWidget):
                 img = QtGui.QImage.fromData(jpg_bytes)
             return img
 
+        def _finish_queue():
+            self._decode_in_flight = False
+            pending = self._pending_decode
+            self._pending_decode = None
+            if pending is not None:
+                p_gen, p_rel, _ = pending
+                if p_gen == self._render_gen and self._priv_raw is not None:
+                    self._dispatch_decode(p_gen, p_rel)
+
         def _done(img: Optional[QtGui.QImage]):
-            if gen != self._render_gen:
-                return
-            if img is None or img.isNull():
-                self.viewport.set_pixmap(None, "画面文件缺失或解密失败")
-                return
-            pm = QtGui.QPixmap.fromImage(img)
-            self._pixmap_cache[rel] = pm
-            while len(self._pixmap_cache) > 32:
-                self._pixmap_cache.popitem(last=False)
-            self.viewport.set_pixmap(pm)
+            if gen == self._render_gen and self._priv_raw is not None:
+                if img is None or img.isNull():
+                    self.viewport.set_pixmap(None, "画面文件缺失或解密失败")
+                else:
+                    pm = QtGui.QPixmap.fromImage(img)
+                    self._put_pixmap_cache(rel, pm)
+                    self.viewport.set_pixmap(pm, cache_key=rel)
+            _finish_queue()
 
         def _err(_msg: str):
-            if gen == self._render_gen:
+            if gen == self._render_gen and self._priv_raw is not None:
                 self.viewport.set_pixmap(None, "画面解密失败或文件不可用")
+            _finish_queue()
 
         run_in_worker(_decode_work, _done, _err, parent=self)

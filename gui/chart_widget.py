@@ -3,12 +3,81 @@ from __future__ import annotations
 
 import datetime
 import math
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from gui import format_duration
 from gui.theme import get_theme_colors
+
+
+def compute_hourly_minutes(day: str, spans: List[Dict[str, Any]]) -> Tuple[List[float], float]:
+    """Accurately clip & distribute active spans across the 24 local hour buckets of `day` (fixes R06a/R06b/R07).
+
+    Merges overlapping intervals before summing so double-counting never occurs, and handles cross-hour
+    and cross-midnight spans accurately. Returns (hrs_24_minutes, total_active_seconds).
+    """
+    hrs = [0.0] * 24
+    if not day or not spans:
+        return hrs, 0.0
+    try:
+        base_dt = datetime.datetime.strptime(day, "%Y-%m-%d")
+    except ValueError:
+        return hrs, 0.0
+
+    day_start = base_dt.timestamp()
+    day_end = (base_dt + datetime.timedelta(days=1)).timestamp()
+    if day_end <= day_start:
+        return hrs, 0.0
+
+    # Collect valid active intervals clipped to [day_start, day_end]
+    intervals: List[Tuple[float, float]] = []
+    for sp in spans:
+        if sp.get("is_idle") or sp.get("is_locked"):
+            continue
+        s = float(sp.get("start_ts", 0.0))
+        e = float(sp.get("end_ts", s))
+        if e <= s:
+            continue
+        cs = max(s, day_start)
+        ce = min(e, day_end)
+        if ce > cs:
+            intervals.append((cs, ce))
+
+    if not intervals:
+        return hrs, 0.0
+
+    # Merge overlapping intervals
+    intervals.sort(key=lambda x: x[0])
+    merged: List[Tuple[float, float]] = [intervals[0]]
+    for cs, ce in intervals[1:]:
+        ps, pe = merged[-1]
+        if cs <= pe:
+            if ce > pe:
+                merged[-1] = (ps, ce)
+        else:
+            merged.append((cs, ce))
+
+    # Build exact local hour boundaries [h_start, h_end) (DST-safe)
+    hour_bounds: List[Tuple[float, float]] = []
+    for h in range(24):
+        hs = (base_dt + datetime.timedelta(hours=h)).timestamp()
+        he = (base_dt + datetime.timedelta(hours=h + 1)).timestamp()
+        hour_bounds.append((hs, he))
+
+    total_sec = 0.0
+    for cs, ce in merged:
+        total_sec += (ce - cs)
+        for h, (hs, he) in enumerate(hour_bounds):
+            if he <= cs:
+                continue
+            if hs >= ce:
+                break
+            ov = min(ce, he) - max(cs, hs)
+            if ov > 0.0:
+                hrs[h] += ov / 60.0
+
+    return hrs, total_sec
 
 
 class HourlyBarChartWidget(QtWidgets.QWidget):
@@ -32,17 +101,16 @@ class HourlyBarChartWidget(QtWidgets.QWidget):
 
     def set_spans(self, day: str, spans: List[Dict[str, Any]]) -> None:
         self._day = day
-        hrs = [0.0] * 24
-        for sp in spans or []:
-            if sp.get("is_idle") or sp.get("is_locked"):
-                continue
-            start_ts = float(sp.get("start_ts", 0.0))
-            end_ts = float(sp.get("end_ts", start_ts))
-            if start_ts <= 0:
-                continue
-            hr = datetime.datetime.fromtimestamp(start_ts).hour
-            hrs[hr] += max(0.0, min(3600.0, end_ts - start_ts)) / 60.0
+        hrs, _ = compute_hourly_minutes(day, spans or [])
         self._hours = hrs
+        self.update()
+
+    def set_hourly_minutes(self, day: str, hours: List[float]) -> None:
+        self._day = day
+        if hours and len(hours) == 24:
+            self._hours = [float(x) for x in hours]
+        else:
+            self._hours = [0.0] * 24
         self.update()
 
     def _plot_rect(self) -> QtCore.QRectF:

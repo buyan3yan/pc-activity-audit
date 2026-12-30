@@ -17,6 +17,7 @@ class StatsView(QtWidgets.QWidget):
         super().__init__(parent)
         self._day: str = ""
         self._spans: List[Dict[str, Any]] = []
+        self._pending_table_rows: Optional[List[Dict[str, Any]]] = None
         self._build_ui()
 
     def _build_ui(self) -> None:
@@ -37,7 +38,7 @@ class StatsView(QtWidgets.QWidget):
         head = QtWidgets.QHBoxLayout()
         h1 = QtWidgets.QLabel("屏幕使用统计")
         h1.setObjectName("TitleH1")
-        self.lbl_active_total = QtWidgets.QLabel("今日活跃时长 --")
+        self.lbl_active_total = QtWidgets.QLabel("所选日期活跃时长 --")
         self.lbl_active_total.setObjectName("MonoLabel")
         self.lbl_active_total.setStyleSheet("font-size: 13.5px; font-weight: 500;")
         head.addWidget(h1)
@@ -129,35 +130,70 @@ class StatsView(QtWidgets.QWidget):
     def set_theme_colors(self, colors: Dict[str, str]) -> None:
         self.hourly_chart.set_theme_colors(colors)
 
-    def set_today_active_sec(self, sec: int) -> None:
-        self.lbl_active_total.setText(f"今日活跃时长 {format_duration(sec)}")
+    def set_today_active_sec(self, sec: int, day: str = "") -> None:
+        prefix = f"{day} 活跃时长 " if day else "所选日期活跃时长 "
+        self.lbl_active_total.setText(f"{prefix}{format_duration(sec)}")
+
+    def clear_data(self) -> None:
+        self._day = ""
+        self._spans = []
+        self._pending_table_rows = None
+        self.hourly_chart.set_hourly_minutes("", [0.0] * 24)
+        self.app_bars.set_app_stats([])
+        self.table.setRowCount(0)
+        self.lbl_active_total.setText("所选日期活跃时长 --")
+
+    def showEvent(self, event) -> None:
+        super().showEvent(event)
+        if self._pending_table_rows is not None:
+            self._populate_table(self._pending_table_rows)
+            self._pending_table_rows = None
+
+    def _populate_table(self, rows: List[Dict[str, Any]]) -> None:
+        self.table.setUpdatesEnabled(False)
+        try:
+            self.table.setRowCount(len(rows))
+            for row_idx, sp in enumerate(rows):
+                start_ts = float(sp.get("start_ts", 0.0))
+                end_ts = float(sp.get("end_ts", start_ts))
+                it_time = QtWidgets.QTableWidgetItem(format_time(start_ts))
+                it_time.setData(QtCore.Qt.ItemDataRole.UserRole, start_ts)
+                it_dur = QtWidgets.QTableWidgetItem(format_duration(max(0.0, end_ts - start_ts)))
+                it_exe = QtWidgets.QTableWidgetItem(str(sp.get("exe_name") or ""))
+                title = str(sp.get("window_title") or "")
+                it_title = QtWidgets.QTableWidgetItem(title)
+                it_title.setToolTip(title)
+                self.table.setItem(row_idx, 0, it_time)
+                self.table.setItem(row_idx, 1, it_dur)
+                self.table.setItem(row_idx, 2, it_exe)
+                self.table.setItem(row_idx, 3, it_title)
+        finally:
+            self.table.setUpdatesEnabled(True)
 
     def set_day_data(
         self,
         day: str,
         app_stats: List[Dict[str, Any]],
         spans: List[Dict[str, Any]],
+        hourly_minutes: Optional[List[float]] = None,
+        active_sec: Optional[int] = None,
     ) -> None:
         self._day = day
         self._spans = (spans or [])[:200]
-        self.hourly_chart.set_spans(day, spans or [])
+        if hourly_minutes is not None:
+            self.hourly_chart.set_hourly_minutes(day, hourly_minutes)
+        else:
+            self.hourly_chart.set_spans(day, spans or [])
+        if active_sec is not None:
+            self.set_today_active_sec(int(active_sec), day=day)
         self.app_bars.set_app_stats(app_stats or [])
 
-        self.table.setRowCount(len(self._spans))
-        for row_idx, sp in enumerate(self._spans):
-            start_ts = float(sp.get("start_ts", 0.0))
-            end_ts = float(sp.get("end_ts", start_ts))
-            it_time = QtWidgets.QTableWidgetItem(format_time(start_ts))
-            it_time.setData(QtCore.Qt.ItemDataRole.UserRole, start_ts)
-            it_dur = QtWidgets.QTableWidgetItem(format_duration(end_ts - start_ts))
-            it_exe = QtWidgets.QTableWidgetItem(str(sp.get("exe_name") or ""))
-            title = str(sp.get("window_title") or "")
-            it_title = QtWidgets.QTableWidgetItem(title)
-            it_title.setToolTip(title)
-            self.table.setItem(row_idx, 0, it_time)
-            self.table.setItem(row_idx, 1, it_dur)
-            self.table.setItem(row_idx, 2, it_exe)
-            self.table.setItem(row_idx, 3, it_title)
+        # Defer 200-row table population when StatsView is hidden
+        if self.isVisible():
+            self._populate_table(self._spans)
+            self._pending_table_rows = None
+        else:
+            self._pending_table_rows = list(self._spans)
 
     def _on_row_clicked(self, row: int, _col: int) -> None:
         if 0 <= row < len(self._spans) and self._day:

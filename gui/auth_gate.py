@@ -360,10 +360,21 @@ class AuthGateWidget(QtWidgets.QWidget):
         cb = QtWidgets.QApplication.clipboard()
         if cb is not None:
             cb.setText(val)
+            # Clear clipboard automatically after 60s if it still holds the copied Master Key
+            QtCore.QTimer.singleShot(60_000, lambda copied=val: self._clear_clipboard_if_matches(copied))
         self.lbl_setup_err.setObjectName("SuccessLabel")
         self.lbl_setup_err.style().unpolish(self.lbl_setup_err)
         self.lbl_setup_err.style().polish(self.lbl_setup_err)
-        self.lbl_setup_err.setText("已复制恢复主密钥，请妥善保存至安全位置")
+        self.lbl_setup_err.setText("已复制恢复主密钥（60 秒后将自动清空剪贴板），请妥善保存")
+
+    @staticmethod
+    def _clear_clipboard_if_matches(expected: str) -> None:
+        try:
+            cb = QtWidgets.QApplication.clipboard()
+            if cb is not None and cb.text() == expected:
+                cb.clear()
+        except Exception:
+            pass
 
     def _set_setup_error(self, msg: str) -> None:
         self.lbl_setup_err.setObjectName("ErrorLabel")

@@ -30,6 +30,27 @@ _DB_CONN_LOCK = threading.Lock()
 _OPEN_RO_CONNS: set[Any] = set()
 
 
+def escape_like(text: str) -> str:
+    """Escape SQLite LIKE wildcards (\\, %, _) for literal substring search with ESCAPE '\\'."""
+    return str(text).replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def read_meta_value_readonly(key: str, default: str = "", db_path: Optional[Path] = None) -> str:
+    """Read a single value from SQLite `meta` via tracked read-only connection (never opens write handle)."""
+    target = Path(db_path) if db_path is not None else get_data_paths()["db_path"]
+    if not target.is_file():
+        return default
+    conn = None
+    try:
+        conn = open_tracked_readonly_db(target)
+        row = conn.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+        return str(row["value"]) if row is not None else default
+    except Exception:
+        return default
+    finally:
+        close_tracked_readonly_db(conn)
+
+
 def get_data_paths() -> Dict[str, Any]:
     """Resolve active vault, DB, mirror, and IPC paths dynamically (test-isolation safe)."""
     cfg = config.get_config() if hasattr(config, "get_config") else None
@@ -356,7 +377,7 @@ def _collector_target() -> Tuple[Path, Path]:
 
 
 def start_collector_process() -> bool:
-    """Start background collector silently if not already running."""
+    """Start background collector silently and verify actual readiness (R01)."""
     set_recording_enabled(True)
     if is_test_or_offscreen() or os.environ.get("PC_AUDIT_NO_AUTOSTART", "") == "1":
         return False
@@ -370,30 +391,44 @@ def start_collector_process() -> bool:
     try:
         if getattr(sys, "frozen", False):
             subprocess.Popen([str(target)], cwd=str(cwd), creationflags=creation_flags, close_fds=True)
-            return True
-        py_exe = Path(sys.executable)
-        pythonw = py_exe.parent / "pythonw.exe"
-        runner = pythonw if pythonw.is_file() else py_exe
-        subprocess.Popen([str(runner), str(target)], cwd=str(cwd), creationflags=creation_flags, close_fds=True)
-        return True
+        else:
+            py_exe = Path(sys.executable)
+            pythonw = py_exe.parent / "pythonw.exe"
+            runner = pythonw if pythonw.is_file() else py_exe
+            subprocess.Popen([str(runner), str(target)], cwd=str(cwd), creationflags=creation_flags, close_fds=True)
     except Exception:
         return False
 
+    # Wait up to 3.5s for actual pipe/mutex readiness rather than blindly reporting Popen success
+    deadline = time.monotonic() + 3.5
+    while time.monotonic() < deadline:
+        if is_collector_running():
+            return True
+        time.sleep(0.15)
+    return is_collector_running()
+
 
 def stop_collector_process() -> bool:
-    """Stop background collector cleanly via Named Pipe shutdown."""
+    """Stop background collector cleanly via Named Pipe shutdown and verify actual exit (R01)."""
     set_recording_enabled(False)
     if is_test_or_offscreen():
-        return True
+        return not is_collector_running()
     resp = pipe_call({"cmd": "shutdown"}, timeout=3.0)
     if isinstance(resp, dict) and resp.get("ok"):
-        deadline = time.monotonic() + 2.5
+        deadline = time.monotonic() + 3.5
         while time.monotonic() < deadline:
             if not is_collector_running():
                 return True
-            time.sleep(0.1)
+            time.sleep(0.12)
         return not is_collector_running()
     return not is_collector_running()
+
+
+def get_autostart_state() -> Tuple[Optional[bool], str]:
+    """Return (True/False/None, detail) for autostart Scheduled Task."""
+    if is_test_or_offscreen():
+        return (False, "离屏模式")
+    return security_acl.query_autostart_state(get_data_paths()["task_name"])
 
 
 def get_autostart_enabled() -> bool:
