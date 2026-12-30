@@ -16,10 +16,10 @@
   #define OutputDir "..\dist"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "PCActivityAudit-Setup"
+  #define OutputBaseFilename "PCActivityAudit-Setup-v3.0.0"
 #endif
 #ifndef AppVersion
-  #define AppVersion "2.0.0"
+  #define AppVersion "3.0.0"
 #endif
 
 [Setup]
@@ -76,6 +76,8 @@ var
   AutoStartHint: TNewStaticText;
   InitializedVaultDir: Boolean;
   PreservedMirrorPath: String;
+  UninstallVaultDir: String;
+  UninstallMirrorLog: String;
 
 function HasFlagParam(const Name: String): Boolean;
 var
@@ -393,20 +395,21 @@ begin
   ConsentMemo.WordWrap := True;
 
   ConsentText :=
-    '欢迎安装 PC Activity Audit（本地电脑安全审计终端）。请确认以下重要安全与隐私原则：' + #13#10#13#10 +
+    '欢迎安装 PC Activity Audit（本地电脑安全审计终端 v3.0.0）。请确认以下重要安全与隐私原则：' + #13#10#13#10 +
     '1. 纯本地审计范围：' + #13#10 +
     '   本软件仅在您的本地计算机运行，用于记录前台窗口活动时间线、低频桌面画面变化帧' +
     '（采用 X25519 + AES-256-GCM 在内存中加密为 .jenc 后再落盘）、桌面/文档/下载目录文件变更、' +
-    '文件复制路径、USB 外设插拔，以及防盗规则触发时的本地摄像头内存加密抓拍。' + #13#10#13#10 +
+    '文件复制路径、USB 外设插拔，以及规则触发时的本地摄像头内存加密抓拍。支持自定义保留天数与容量上限。' + #13#10#13#10 +
     '2. 严格隐私红线（绝不越界）：' + #13#10 +
     '   • 绝不安装键盘记录钩子（Zero Keylogging），绝不记录任何按键内容；' + #13#10 +
-    '   • 绝不读取剪贴板文本或密码内容（Zero Clipboard Text Reading）；' + #13#10 +
-    '   • 100% 纯本地运行：不包含 HTTP 网页服务端、不启动 Web 监听端口、不连接外网、无任何遥测上传。' + #13#10#13#10 +
+    '   • 后台采集绝不读取剪贴板文本或密码内容（Zero Clipboard Text Reading，仅读取 CF_HDROP 文件路径）；' + #13#10 +
+    '   • 100% 纯本地运行：不包含 HTTP 网页服务端、不启动 Web 监听端口、不连接外网、无任何遥测上传；' + #13#10 +
+    '   • 跨显示器检测可见密码管理器、网银及无痕浏览器窗口并自动跳过截屏。' + #13#10#13#10 +
     '3. 两级加密保管库责任：' + #13#10 +
-    '   首次打开控制台时您需要设定“底层长主密钥”和“4 位快捷密码”。所有历史截图与抓拍仅凭您的主密钥解密；' +
-    '请务必妥善备份底层长主密钥，若遗忘长主密钥将无法恢复历史加密记录。' + #13#10#13#10 +
-    '4. 自主控制与干净卸载：' + #13#10 +
-    '   您可以随时在应用“安全与设置”中关闭开机自启、停止后台记录、深度锁定或销毁数据；' +
+    '   首次打开控制台时您需要设定“恢复主密钥”和“4 位快捷密码”。所有历史截图与抓拍仅凭您的主密钥解密；' +
+    '请务必妥善备份恢复主密钥，若遗忘主密钥将无法恢复历史加密记录。' + #13#10#13#10 +
+    '4. 自主控制与安全卸载：' + #13#10 +
+    '   您可以随时在应用“安全与设置”中关闭开机自启、停止后台记录、深度锁定或清空数据；' +
     '若不同意以上条款，请点击“取消”退出安装（不会写入任何文件、任务或快捷方式）。';
   ConsentMemo.Text := ConsentText;
 
@@ -641,9 +644,85 @@ begin
   end;
 end;
 
+function IsUnsafePurgeDir(const DirPath: String): Boolean;
+var
+  Norm, Prof, LocalApp, RoamApp, WinDir, SysDrive, ProgF, ProgF86: String;
+begin
+  Result := True;
+  Norm := Uppercase(RemoveBackslashUnlessRoot(Trim(DirPath)));
+  if (Norm = '') or (Length(Norm) <= 3) then
+    Exit;
+
+  Prof := Uppercase(RemoveBackslashUnlessRoot(Trim(GetEnv('USERPROFILE'))));
+  LocalApp := Uppercase(RemoveBackslashUnlessRoot(Trim(GetEnv('LOCALAPPDATA'))));
+  RoamApp := Uppercase(RemoveBackslashUnlessRoot(Trim(GetEnv('APPDATA'))));
+  WinDir := Uppercase(RemoveBackslashUnlessRoot(Trim(GetEnv('WINDIR'))));
+  SysDrive := Uppercase(RemoveBackslashUnlessRoot(Trim(GetEnv('SYSTEMDRIVE'))));
+  ProgF := Uppercase(RemoveBackslashUnlessRoot(Trim(GetEnv('PROGRAMFILES'))));
+  ProgF86 := Uppercase(RemoveBackslashUnlessRoot(Trim(GetEnv('PROGRAMFILES(X86)'))));
+
+  if (Norm = Prof) or (Norm = LocalApp) or (Norm = RoamApp) or (Norm = WinDir) or
+     (Norm = ProgF) or (Norm = ProgF86) or (Norm = SysDrive + '\USERS') or
+     (Norm = Prof + '\DESKTOP') or (Norm = Prof + '\DOCUMENTS') or (Norm = Prof + '\DOWNLOADS') then
+    Exit;
+
+  Result := False;
+end;
+
+procedure SafePurgeManagedVault(const VaultDir: String);
+var
+  CleanVault, MarkerPath: String;
+begin
+  CleanVault := RemoveBackslashUnlessRoot(Trim(VaultDir));
+  if (CleanVault = '') or (not DirExists(CleanVault)) or IsUnsafePurgeDir(CleanVault) then
+    Exit;
+
+  { 5.4 Safety Gate: require explicit managed ownership marker before deleting any vault contents }
+  MarkerPath := CleanVault + '\.pca_vault_marker';
+  if not FileExists(MarkerPath) then
+    Exit;
+
+  { Delete ONLY known app-managed subfolders & files so unrelated files in shared directories survive untouched }
+  if DirExists(CleanVault + '\frames') then
+    DelTree(CleanVault + '\frames', True, True, True);
+  if DirExists(CleanVault + '\camera') then
+    DelTree(CleanVault + '\camera', True, True, True);
+
+  DeleteFile(CleanVault + '\audit.db');
+  DeleteFile(CleanVault + '\audit.db-wal');
+  DeleteFile(CleanVault + '\audit.db-shm');
+  DeleteFile(CleanVault + '\vault_pub.key');
+  DeleteFile(CleanVault + '\vault_master.json');
+  DeleteFile(CleanVault + '\vault_pin.json');
+  DeleteFile(CleanVault + '\vault_pin_cache.bin');
+  DeleteFile(CleanVault + '\service.log');
+  DeleteFile(CleanVault + '\daemon.pid');
+  DeleteFile(MarkerPath);
+
+  { Remove parent VaultDir ONLY if now completely empty }
+  RemoveDir(CleanVault);
+end;
+
+procedure SafePurgeMirrorLog(const MirrorLog: String);
+var
+  CleanMirror, MirrorDir: String;
+begin
+  CleanMirror := Trim(MirrorLog);
+  if CleanMirror = '' then
+    Exit;
+  { Delete ONLY the exact audit_mirror.log file itself and remove its parent dir ONLY if empty }
+  if FileExists(CleanMirror) and (CompareText(ExtractFileName(CleanMirror), 'audit_mirror.log') = 0) then
+  begin
+    DeleteFile(CleanMirror);
+    MirrorDir := RemoveBackslashUnlessRoot(ExtractFileDir(CleanMirror));
+    if (MirrorDir <> '') and (not IsUnsafePurgeDir(MirrorDir)) and DirExists(MirrorDir) then
+      RemoveDir(MirrorDir);
+  end;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  AppDir, ConfigPath, TaskName, VaultDir, MirrorLog, ShortcutSuffix, PipeName: String;
+  AppDir, ConfigPath, TaskName, ShortcutSuffix, PipeName: String;
   DesktopLnk, ProgramsLnk: String;
 begin
   if CurUninstallStep = usUninstall then
@@ -655,6 +734,14 @@ begin
       TaskName := Trim(ReadExistingConfigField(ConfigPath, 'task_name'));
     if TaskName = '' then
       TaskName := 'PCActivityAuditDaemon';
+
+    { Capture VaultDir & MirrorLogPath BEFORE Inno deletes config.json and the Uninstall registry key }
+    UninstallVaultDir := Trim(GetPreviousData('VaultDir', ''));
+    if UninstallVaultDir = '' then
+      UninstallVaultDir := Trim(ReadExistingConfigField(ConfigPath, 'data_dir'));
+    UninstallMirrorLog := Trim(GetPreviousData('MirrorLogPath', ''));
+    if UninstallMirrorLog = '' then
+      UninstallMirrorLog := Trim(ReadExistingConfigField(ConfigPath, 'mirror_log_path'));
 
     PipeName := Trim(ReadExistingConfigField(ConfigPath, 'pipe_name'));
     StopProcessesInDir(AppDir, PipeName);
@@ -675,12 +762,8 @@ begin
     AppDir := RemoveBackslashUnlessRoot(ExpandConstant('{app}'));
     if HasFlagParam('PURGEVAULT') then
     begin
-      VaultDir := Trim(GetPreviousData('VaultDir', ''));
-      MirrorLog := Trim(GetPreviousData('MirrorLogPath', ''));
-      if (VaultDir <> '') and DirExists(VaultDir) then
-        DelTree(VaultDir, True, True, True);
-      if (MirrorLog <> '') and DirExists(ExtractFileDir(MirrorLog)) then
-        DelTree(ExtractFileDir(MirrorLog), True, True, True);
+      SafePurgeManagedVault(UninstallVaultDir);
+      SafePurgeMirrorLog(UninstallMirrorLog);
     end;
     if DirExists(AppDir + '\_internal') then
       DelTree(AppDir + '\_internal', True, True, True);

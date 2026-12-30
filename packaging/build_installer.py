@@ -1,8 +1,11 @@
-"""Clean-room builder for PCActivityAudit-Setup.exe (PyInstaller + Inno Setup 6).
+"""Clean-room builder for PCActivityAudit-Setup-v3.0.0.exe & PCActivityAudit-Upgrade-v3.0.0.exe.
 
 Stages only clean runtime product files into a neutral build root (D:\\_pca_build\\src),
 builds --onedir shared-_internal binaries via D:\\_pca_build\\venv\\Scripts\\pyinstaller.exe,
-and packages dist\\PCActivityAudit-Setup.exe via Inno Setup 6 (ISCC.exe).
+and packages BOTH:
+  1. dist\\PCActivityAudit-Setup-v<ver>.exe    (self-contained full installer + in-place upgrade)
+  2. dist\\PCActivityAudit-Upgrade-v<ver>.exe  (lightweight ~8-12 MB v2->v3 upgrader with SHA-256 backup & rollback)
+  3. dist\\SHA256SUMS.txt                      (unified SHA-256 checksums for all release executables)
 """
 from __future__ import annotations
 
@@ -12,11 +15,11 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
-import sys
 import time
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BUILD_ROOT = Path(r"D:\_pca_build")
+DEFAULT_VERSION = "3.0.0"
 
 COMPLIANCE_DOC_FILES = [
     "LICENSE",
@@ -159,7 +162,43 @@ def ensure_iss_utf8_bom(iss_path: Path) -> None:
         iss_path.write_bytes(b"\xef\xbb\xbf" + raw)
 
 
-def build_all(build_root: Path, app_version: str = "2.0.0") -> dict[str, object]:
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fp:
+        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest().upper()
+
+
+def stage_upgrade_payload(built_app_dir: Path, upgrade_stage_dir: Path) -> list[str]:
+    """Copy updated executables, compliance docs, and base_library.zip (skipping unchanged Qt6/Python DLLs)."""
+    if upgrade_stage_dir.exists():
+        shutil.rmtree(upgrade_stage_dir)
+    upgrade_stage_dir.mkdir(parents=True, exist_ok=True)
+
+    included: list[str] = []
+    for top_name in (
+        "PCActivityAudit.exe",
+        "PCActivityAuditCollector.exe",
+        *COMPLIANCE_DOC_FILES,
+    ):
+        src = built_app_dir / top_name
+        if src.is_file():
+            shutil.copy2(src, upgrade_stage_dir / top_name)
+            included.append(top_name)
+
+    # Always include _internal\base_library.zip so any new stdlib import works seamlessly over v2 runtime
+    base_lib = built_app_dir / "_internal" / "base_library.zip"
+    if base_lib.is_file():
+        dst_internal = upgrade_stage_dir / "_internal"
+        dst_internal.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(base_lib, dst_internal / "base_library.zip")
+        included.append("_internal/base_library.zip")
+
+    return included
+
+
+def build_all(build_root: Path, app_version: str = DEFAULT_VERSION) -> dict[str, object]:
     t0 = time.monotonic()
     venv_dir = build_root / "venv"
     pyinstaller_exe = venv_dir / "Scripts" / "pyinstaller.exe"
@@ -169,7 +208,6 @@ def build_all(build_root: Path, app_version: str = "2.0.0") -> dict[str, object]
     if not venv_python.is_file():
         raise FileNotFoundError(f"Build venv python not found: {venv_python}")
 
-    # Sanity-check PySide6-Essentials availability before building
     chk = subprocess.run(
         [str(venv_python), "-B", "-c", "import PySide6.QtWidgets, PySide6.QtSvg; print(PySide6.__version__)"],
         capture_output=True,
@@ -185,9 +223,10 @@ def build_all(build_root: Path, app_version: str = "2.0.0") -> dict[str, object]
     work_dir = build_root / "build"
     pyi_dist_dir = build_root / "dist"
     inno_stage_dir = build_root / "inno_stage"
+    upgrade_stage_dir = build_root / "inno_upgrade_stage"
     ws_dist_dir = PROJECT_ROOT / "dist"
 
-    for d in (work_dir, pyi_dist_dir, inno_stage_dir):
+    for d in (work_dir, pyi_dist_dir, inno_stage_dir, upgrade_stage_dir):
         if d.exists():
             shutil.rmtree(d)
         d.mkdir(parents=True, exist_ok=True)
@@ -220,15 +259,15 @@ def build_all(build_root: Path, app_version: str = "2.0.0") -> dict[str, object]
     ).is_file():
         raise FileNotFoundError(f"Expected binaries missing under {built_app_dir}")
 
-    # Copy compliance & license notices alongside binaries (GPL-3.0 / PySide6 LGPL-3.0)
     for doc_name in COMPLIANCE_DOC_FILES:
         doc_src = PROJECT_ROOT / doc_name
         if doc_src.is_file():
             shutil.copy2(doc_src, built_app_dir / doc_name)
 
-    # Copy to Inno staging tree & workspace dist/
     inno_app_dir = inno_stage_dir / "PCActivityAudit"
     shutil.copytree(built_app_dir, inno_app_dir)
+
+    upgrade_files = stage_upgrade_payload(built_app_dir, upgrade_stage_dir)
 
     ws_dist_dir.mkdir(parents=True, exist_ok=True)
     ws_app_dir = ws_dist_dir / "PCActivityAudit"
@@ -236,51 +275,77 @@ def build_all(build_root: Path, app_version: str = "2.0.0") -> dict[str, object]
         shutil.rmtree(ws_app_dir)
     shutil.copytree(built_app_dir, ws_app_dir)
 
-    iss_path = PROJECT_ROOT / "packaging" / "installer.iss"
-    ensure_iss_utf8_bom(iss_path)
-
-    setup_out = ws_dist_dir / "PCActivityAudit-Setup.exe"
+    # 1. Build Full Self-Contained Installer
+    setup_base = f"PCActivityAudit-Setup-v{app_version}"
+    setup_out = ws_dist_dir / f"{setup_base}.exe"
     if setup_out.exists():
         setup_out.unlink()
 
-    iscc_cmd = [
+    iss_path = PROJECT_ROOT / "packaging" / "installer.iss"
+    ensure_iss_utf8_bom(iss_path)
+    iscc_setup_cmd = [
         str(iscc_exe),
         f"/DStagingDir={inno_app_dir}",
         f"/DOutputDir={ws_dist_dir}",
-        "/DOutputBaseFilename=PCActivityAudit-Setup",
+        f"/DOutputBaseFilename={setup_base}",
         f"/DAppVersion={app_version}",
         str(iss_path),
     ]
-    print(f"[build] Running Inno Setup: {' '.join(iscc_cmd)}")
-    iscc_res = subprocess.run(iscc_cmd, cwd=str(PROJECT_ROOT / "packaging"))
-    if iscc_res.returncode != 0:
-        raise RuntimeError(f"ISCC.exe failed with exit code {iscc_res.returncode}")
-    if not setup_out.is_file():
-        raise FileNotFoundError(f"Installer output missing: {setup_out}")
+    print(f"[build] Running Inno Setup (Full Installer): {' '.join(iscc_setup_cmd)}")
+    res1 = subprocess.run(iscc_setup_cmd, cwd=str(PROJECT_ROOT / "packaging"))
+    if res1.returncode != 0 or not setup_out.is_file():
+        raise RuntimeError(f"ISCC.exe failed for full installer (rc={res1.returncode})")
 
-    # Generate SHA256SUMS.txt for GitHub Release verification
-    h = hashlib.sha256()
-    with setup_out.open("rb") as fp:
-        for chunk in iter(lambda: fp.read(1024 * 1024), b""):
-            h.update(chunk)
-    setup_sha256 = h.hexdigest().upper()
+    # 2. Build Lightweight Upgrade Package (~7-10 MB)
+    upg_base = f"PCActivityAudit-Upgrade-v{app_version}"
+    upg_out = ws_dist_dir / f"{upg_base}.exe"
+    if upg_out.exists():
+        upg_out.unlink()
+
+    upg_iss_path = PROJECT_ROOT / "packaging" / "upgrader.iss"
+    ensure_iss_utf8_bom(upg_iss_path)
+    iscc_upg_cmd = [
+        str(iscc_exe),
+        f"/DUpgradeStagingDir={upgrade_stage_dir}",
+        f"/DOutputDir={ws_dist_dir}",
+        f"/DOutputBaseFilename={upg_base}",
+        f"/DAppVersion={app_version}",
+        str(upg_iss_path),
+    ]
+    print(f"[build] Running Inno Setup (Lightweight Upgrader): {' '.join(iscc_upg_cmd)}")
+    res2 = subprocess.run(iscc_upg_cmd, cwd=str(PROJECT_ROOT / "packaging"))
+    if res2.returncode != 0 or not upg_out.is_file():
+        raise RuntimeError(f"ISCC.exe failed for upgrader (rc={res2.returncode})")
+
+    # 3. Unified SHA256SUMS.txt covering both executables
+    setup_sha = _sha256_file(setup_out)
+    upg_sha = _sha256_file(upg_out)
     sha_file = ws_dist_dir / "SHA256SUMS.txt"
-    sha_file.write_text(f"{setup_sha256}  {setup_out.name}\n", encoding="utf-8")
+    sha_file.write_text(
+        f"{setup_sha}  {setup_out.name}\n"
+        f"{upg_sha}  {upg_out.name}\n",
+        encoding="utf-8",
+    )
 
     elapsed = round(time.monotonic() - t0, 2)
     payload_bytes = sum(p.stat().st_size for p in built_app_dir.rglob("*") if p.is_file())
-    setup_bytes = setup_out.stat().st_size
     summary = {
+        "version": app_version,
         "pyside6_version": pyside_ver,
         "staged_source_files": len(staged_files),
         "purged_stale_pycs": purged_pycs,
+        "upgrade_included_files": upgrade_files,
         "dist_app_dir": str(ws_app_dir),
         "inno_stage_dir": str(inno_stage_dir),
+        "upgrade_stage_dir": str(upgrade_stage_dir),
         "installer_exe": str(setup_out),
-        "installer_sha256": setup_sha256,
+        "installer_size_mb": round(setup_out.stat().st_size / (1024 * 1024), 2),
+        "installer_sha256": setup_sha,
+        "upgrader_exe": str(upg_out),
+        "upgrader_size_mb": round(upg_out.stat().st_size / (1024 * 1024), 2),
+        "upgrader_sha256": upg_sha,
         "sha256sums_file": str(sha_file),
         "onedir_payload_mb": round(payload_bytes / (1024 * 1024), 2),
-        "installer_size_mb": round(setup_bytes / (1024 * 1024), 2),
         "elapsed_sec": elapsed,
     }
     print("[build] Summary:", summary)
@@ -288,9 +353,9 @@ def build_all(build_root: Path, app_version: str = "2.0.0") -> dict[str, object]
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build PC Activity Audit self-contained Windows installer.")
+    parser = argparse.ArgumentParser(description="Build PC Activity Audit v3 full installer & lightweight upgrader.")
     parser.add_argument("--build-root", type=Path, default=DEFAULT_BUILD_ROOT)
-    parser.add_argument("--version", default="2.0.0")
+    parser.add_argument("--version", default=DEFAULT_VERSION)
     args = parser.parse_args(argv)
     build_all(args.build_root, app_version=args.version)
     return 0
