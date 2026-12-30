@@ -1,0 +1,50 @@
+# Python bytecode & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Build & packaging outputs (publish installers via GitHub Releases, not Git tree)
+dist/
+build/
+*.egg-info/
+
+# Runtime audit vault, cryptographic keys, logs, and local configs (NEVER commit)
+Vault/
+Mirror/
+frames/
+camera/
+*.jenc
+*.jpg
+*.jpeg
+*.png
+*.db
+*.db-wal
+*.db-shm
+*.log
+daemon.pid
+config.json
+vault_pub.key
+vault_master.json
+vault_pin.json
+vault_pin_cache.bin
+
+# Certificates & secrets
+*.pfx
+*.p12
+*.key
+*.pem
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
+.DS_Store

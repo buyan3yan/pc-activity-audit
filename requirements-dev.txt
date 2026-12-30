@@ -1,0 +1,5 @@
+# Development, testing, and clean-room packaging dependencies
+-r requirements.txt
+pytest==9.2.0
+pyinstaller==6.22.3
+pyinstaller-hooks-contrib==2026.11
