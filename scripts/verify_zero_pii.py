@@ -345,6 +345,7 @@ def verify_all(
     dist_dir: Path | None,
     inno_stage_dir: Path | None,
     installer_exe: Path | None,
+    upgrader_exe: Path | None = None,
     repo_dir: Path | None = None,
     extra_forbidden: Iterable[str] = (),
 ) -> dict:
@@ -393,6 +394,16 @@ def verify_all(
             pii_hits.append(f"[installer-exe] {h}")
         stats["innounp_used"] = _scan_innounp_if_available(installer_exe, patterns, stats, pii_hits, file_hits)
 
+    if upgrader_exe is not None:
+        if not upgrader_exe.is_file():
+            raise FileNotFoundError(f"Upgrader executable missing: {upgrader_exe}")
+        stats["files_scanned"] += 1
+        nbytes, hits = _scan_bytes_chunked(upgrader_exe, patterns, stats)
+        stats["bytes_scanned"] += nbytes
+        for h in hits:
+            pii_hits.append(f"[upgrader-exe] {h}")
+        _scan_innounp_if_available(upgrader_exe, patterns, stats, pii_hits, file_hits)
+
     result = {
         **stats,
         "pii_hit_count": len(pii_hits),
@@ -408,12 +419,21 @@ def main(argv: List[str] | None = None) -> int:
     parser.add_argument("--stage", type=Path, default=Path(r"D:\_pca_build\src"))
     parser.add_argument("--dist", type=Path, default=Path("dist"))
     parser.add_argument("--inno-stage", type=Path, default=Path(r"D:\_pca_build\inno_stage"))
-    parser.add_argument("--installer", type=Path, default=Path(r"dist\PCActivityAudit-Setup.exe"))
+    parser.add_argument("--installer", type=Path, default=Path(r"dist\PCActivityAudit-Setup-v3.0.0.exe"))
+    parser.add_argument("--upgrader", type=Path, default=None, help="Optional lightweight upgrader executable to scan.")
     parser.add_argument("--check-repo", type=Path, default=None, help="Also scan repository text tree for personal PII.")
     parser.add_argument("--extra-forbidden", action="append", default=[], help="Additional forbidden token(s) to scan.")
     args = parser.parse_args(argv)
 
-    res = verify_all(args.stage, args.dist, args.inno_stage, args.installer, repo_dir=args.check_repo, extra_forbidden=args.extra_forbidden)
+    res = verify_all(
+        args.stage,
+        args.dist,
+        args.inno_stage,
+        args.installer,
+        upgrader_exe=args.upgrader,
+        repo_dir=args.check_repo,
+        extra_forbidden=args.extra_forbidden,
+    )
     print(
         "[verify_zero_pii] "
         f"files={res['files_scanned']} "

@@ -438,6 +438,7 @@ def _phase_b_install_and_run(
     assert isinstance(ping_resp, dict) and ping_resp.get("ok"), f"Collector Named Pipe ping failed: {ping_resp}"
     assert (vault_dir / "audit.db").is_file(), f"Sandbox audit.db not created in {vault_dir}"
     assert (vault_dir / "daemon.pid").is_file(), f"Sandbox daemon.pid not created in {vault_dir}"
+    assert (vault_dir / ".pca_vault_marker").is_file(), f"Sandbox .pca_vault_marker not created in {vault_dir}"
     _assert_zero_process_sockets(col_proc.pid, "PCActivityAuditCollector.exe")
 
     # Start GUI standalone without system Python
@@ -547,7 +548,115 @@ def _phase_c_uninstall(
     print("[sandbox] Phase C PASS: Uninstaller cleanly stopped collector and removed binaries, config, _internal, shortcuts, and task.")
 
 
-def run_sandbox_verification(installer_exe: Path, keep_sandbox: bool = False) -> None:
+def _phase_d_safe_purgevault_and_upgrader(
+    installer_exe: Path,
+    upgrader_exe: Path | None,
+    sandbox_root: Path,
+    env: dict[str, str],
+    task_name: str,
+    suffix: str,
+) -> None:
+    # 1. Verify safe /PURGEVAULT removes managed vault files while keeping unrelated user files untouched (5.4)
+    print("[sandbox] Phase D1: Testing safe /PURGEVAULT ownership marker & unrelated file preservation...")
+    pv_app = sandbox_root / "PurgeApp"
+    pv_vault = sandbox_root / "PurgeVault"
+    res = subprocess.run(
+        [
+            str(installer_exe),
+            "/VERYSILENT",
+            "/SUPPRESSMSGBOXES",
+            "/NORESTART",
+            "/ACCEPTCONSENT=1",
+            "/NOAUTORUN=1",
+            "/NOCOLLECTORLAUNCH=1",
+            f"/DIR={pv_app}",
+            f"/VAULTDIR={pv_vault}",
+            f"/TASKNAME={task_name}",
+            f"/SHORTCUTSUFFIX={suffix}",
+        ],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert res.returncode == 0, f"PurgeVault prep install failed: {res.stderr}"
+    (pv_vault / ".pca_vault_marker").write_text('{"app":"PCActivityAudit","marker":"managed_vault"}', encoding="utf-8")
+    import sqlite3
+    conn_init = sqlite3.connect(str(pv_vault / "audit.db"))
+    conn_init.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
+    conn_init.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('recording_enabled', '0')")
+    conn_init.commit()
+    conn_init.close()
+    (pv_vault / "frames").mkdir(parents=True, exist_ok=True)
+    (pv_vault / "frames" / "f.jenc").write_bytes(b"enc")
+    unrelated = pv_vault / "unrelated_user_file.txt"
+    unrelated.write_text("do not delete me", encoding="utf-8")
+
+    # 2. If upgrader_exe is provided, test both refusal on empty dir AND real upgrade with backup & R01 stop respect
+    if upgrader_exe is not None and upgrader_exe.is_file():
+        print("[sandbox] Phase D2: Testing lightweight upgrader refusal on missing runtime...")
+        empty_dir = sandbox_root / "EmptyNotInstalled"
+        bad_res = subprocess.run(
+            [str(upgrader_exe), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/DIR={empty_dir}"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        assert bad_res.returncode != 0, "Upgrader MUST fail on directory missing v2 runtime!"
+        assert not (empty_dir / "PCActivityAudit.exe").exists(), "Upgrader must not write files to invalid dir!"
+
+        print("[sandbox] Phase D3: Testing lightweight upgrader in-place upgrade, SHA-256 backup & R01 stop...")
+        (pv_vault / "vault_pub.key").write_bytes(b"0" * 32)
+
+        upg_res = subprocess.run(
+            [str(upgrader_exe), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", f"/DIR={pv_app}"],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
+        assert upg_res.returncode == 0, f"Upgrader failed (rc={upg_res.returncode}): {upg_res.stderr}"
+        backups = list((pv_app / "backups").glob("v2_backup_*"))
+        assert len(backups) == 1, f"Expected 1 timestamped backup folder, got {backups}"
+        manifest = backups[0] / "BACKUP_SHA256.txt"
+        assert manifest.is_file(), "BACKUP_SHA256.txt missing!"
+        assert (pv_vault / "vault_pub.key").read_bytes() == b"0" * 32, "vault_pub.key must survive upgrade!"
+        # Wait briefly and verify collector respected recording_enabled=0 and exited cleanly (R01)
+        time.sleep(1.5)
+        ping_after = _pipe_json_call(env["PC_AUDIT_PIPE_NAME"], {"cmd": "ping"}, timeout_sec=0.5)
+        assert ping_after is None, f"Collector should stay stopped when recording_enabled=0, got {ping_after}"
+        print(f"[sandbox] Phase D2/D3 PASS: Upgrader refused empty dir, created read-only backup at {backups[0].name}, preserved vault, respected R01.")
+
+    # Now run unins000.exe /PURGEVAULT and confirm managed files deleted while unrelated file survives!
+    unins_exe = pv_app / "unins000.exe"
+    res_u = subprocess.run(
+        [str(unins_exe), "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/PURGEVAULT"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert res_u.returncode == 0, f"PurgeVault uninstall failed: {res_u.stderr}"
+    deadline = time.monotonic() + 25.0
+    while time.monotonic() < deadline:
+        if not (pv_vault / "audit.db").exists() and not (pv_app / "PCActivityAudit.exe").exists():
+            break
+        time.sleep(0.25)
+    assert not (pv_vault / "audit.db").exists(), "/PURGEVAULT should remove managed audit.db"
+    assert not (pv_vault / "frames").exists(), "/PURGEVAULT should remove managed frames/"
+    assert not (pv_vault / ".pca_vault_marker").exists(), "/PURGEVAULT should remove marker"
+    assert unrelated.is_file() and unrelated.read_text(encoding="utf-8") == "do not delete me", (
+        "5.4 FAIL: /PURGEVAULT deleted an unrelated user file in shared vault dir!"
+    )
+    print("[sandbox] Phase D1 PASS: /PURGEVAULT removed managed vault files while preserving unrelated user files.")
+
+
+def run_sandbox_verification(
+    installer_exe: Path,
+    upgrader_exe: Path | None = None,
+    keep_sandbox: bool = False,
+) -> None:
     if not installer_exe.is_file():
         raise FileNotFoundError(f"Installer executable not found: {installer_exe}")
 
@@ -565,7 +674,8 @@ def run_sandbox_verification(installer_exe: Path, keep_sandbox: bool = False) ->
             installer_exe, sandbox_root, env, task_name, suffix
         )
         _phase_c_uninstall(app_dir, vault_dir, col_proc, env, task_name, suffix)
-        print("[verify_sandbox] ALL PHASES PASSED (Decline / Install+Run / Uninstall).")
+        _phase_d_safe_purgevault_and_upgrader(installer_exe, upgrader_exe, sandbox_root, env, task_name, suffix)
+        print("[verify_sandbox] ALL PHASES PASSED (Decline / Install+Run / Uninstall / Safe PurgeVault / Upgrader).")
     finally:
         if col_proc is not None and col_proc.poll() is None:
             try:
@@ -584,11 +694,16 @@ def run_sandbox_verification(installer_exe: Path, keep_sandbox: bool = False) ->
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Verify PCActivityAudit-Setup.exe in an isolated sandbox.")
-    parser.add_argument("--installer", type=Path, default=Path(r"dist\PCActivityAudit-Setup.exe"))
+    parser = argparse.ArgumentParser(description="Verify PCActivityAudit v3 installer & upgrader in an isolated sandbox.")
+    parser.add_argument("--installer", type=Path, default=Path(r"dist\PCActivityAudit-Setup-v3.0.0.exe"))
+    parser.add_argument("--upgrader", type=Path, default=None)
     parser.add_argument("--keep-sandbox", action="store_true")
     args = parser.parse_args(argv)
-    run_sandbox_verification(args.installer.resolve(), keep_sandbox=args.keep_sandbox)
+    run_sandbox_verification(
+        args.installer.resolve(),
+        upgrader_exe=args.upgrader.resolve() if args.upgrader else None,
+        keep_sandbox=args.keep_sandbox,
+    )
     return 0
 
 
